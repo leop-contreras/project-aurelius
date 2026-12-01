@@ -35,3 +35,4 @@ lb
 lb-race
 middleware
 *.exe
+certs/

@@ -34,6 +34,13 @@ echo "Loading instance image..."
 docker pull hashicorp/http-echo:latest
 minikube image load hashicorp/http-echo:latest
 
+echo "Creating the certificates..."
+if [ ! -f certs/ca.crt ]; then
+  bash certs.sh
+fi
+kubectl create secret generic grpc-server-secret --from-file=tls.crt=certs/server.crt --from-file=tls.key=certs/server.key --from-file=ca.crt=certs/ca.crt --dry-run=client -o yaml | kubectl apply -f -
+kubectl create secret generic grpc-client-secret --from-file=tls.crt=certs/client.crt --from-file=tls.key=certs/client.key --from-file=ca.crt=certs/ca.crt --dry-run=client -o yaml | kubectl apply -f -
+
 echo "Building images..."
 for image in backend api-service events-service nginx-gateway frontend; do
   minikube image build -t aurelius-$image:latest ./$image
