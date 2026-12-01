@@ -1,0 +1,209 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-get
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: backend-get
+  template:
+    metadata:
+      labels:
+        app: backend-get
+    spec:
+      containers:
+        - name: backend
+          image: aurelius-backend:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 50051
+          env:
+            - name: DB_HOST
+              value: db
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: GATEWAY_GRPC_ADDR
+              value: nginx-gateway:9000
+            - name: KAFKA_BROKER
+              value: kafka:9092
+            - name: MAX_CONTAINERS
+              value: "5"
+            - name: ROLE
+              value: get
+            - name: DEBUG_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 5
+            timeoutSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-get
+spec:
+  clusterIP: None
+  selector:
+    app: backend-get
+  ports:
+    - port: 50051
+      targetPort: 50051
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-post
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: backend-post
+  template:
+    metadata:
+      labels:
+        app: backend-post
+    spec:
+      containers:
+        - name: backend
+          image: aurelius-backend:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 50051
+          env:
+            - name: DB_HOST
+              value: db
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: GATEWAY_GRPC_ADDR
+              value: nginx-gateway:9000
+            - name: KAFKA_BROKER
+              value: kafka:9092
+            - name: MAX_CONTAINERS
+              value: "5"
+            - name: ROLE
+              value: post
+            - name: DEBUG_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 5
+            timeoutSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-post
+spec:
+  clusterIP: None
+  selector:
+    app: backend-post
+  ports:
+    - port: 50051
+      targetPort: 50051
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-put
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: backend-put
+  template:
+    metadata:
+      labels:
+        app: backend-put
+    spec:
+      containers:
+        - name: backend
+          image: aurelius-backend:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 50051
+          env:
+            - name: DB_HOST
+              value: db
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: GATEWAY_GRPC_ADDR
+              value: nginx-gateway:9000
+            - name: KAFKA_BROKER
+              value: kafka:9092
+            - name: MAX_CONTAINERS
+              value: "5"
+            - name: ROLE
+              value: put
+            - name: DEBUG_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 5
+            timeoutSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-put
+spec:
+  clusterIP: None
+  selector:
+    app: backend-put
+  ports:
+    - port: 50051
+      targetPort: 50051

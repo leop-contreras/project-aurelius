@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: events-audit
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: events-audit
+  template:
+    metadata:
+      labels:
+        app: events-audit
+    spec:
+      containers:
+        - name: events
+          image: aurelius-events-service:latest
+          imagePullPolicy: Never
+          env:
+            - name: KAFKA_BROKER
+              value: kafka:9092
+            - name: DB_HOST
+              value: db
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: ROLE
+              value: audit
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: events-history
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: events-history
+  template:
+    metadata:
+      labels:
+        app: events-history
+    spec:
+      containers:
+        - name: events
+          image: aurelius-events-service:latest
+          imagePullPolicy: Never
+          env:
+            - name: KAFKA_BROKER
+              value: kafka:9092
+            - name: DB_HOST
+              value: db
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_PASSWORD
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: POSTGRES_DB
+            - name: ROLE
+              value: history
