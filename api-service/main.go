@@ -15,6 +15,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -44,6 +45,13 @@ func loadClientTLSCredentials() (credentials.TransportCredentials, error) {
 	return credentials.NewTLS(config), nil
 }
 
+func traceIDHeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Trace-ID", trace.SpanContextFromContext(r.Context()).TraceID().String())
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	shutdown := otelx.Setup(context.Background())
 	defer shutdown(context.Background())
@@ -69,5 +77,5 @@ func main() {
 	http.HandleFunc("GET /challenges", instanceController.ListChallengesHandler)
 
 	log.Println("Server is running on port 8080...")
-	log.Fatal(http.ListenAndServe(":8080", otelhttp.NewHandler(http.DefaultServeMux, "api-service")))
+	log.Fatal(http.ListenAndServe(":8080", otelhttp.NewHandler(traceIDHeader(http.DefaultServeMux), "api-service")))
 }
