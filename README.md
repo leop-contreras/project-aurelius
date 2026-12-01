@@ -18,23 +18,26 @@ Then open <http://localhost:8080>.
 |---|---|
 | 1 | Checks that `docker`, `minikube` and `kubectl` exist and docker is running. |
 | 2 | If `minikube status` fails, creates the cluster (6 GB, 4 CPUs) and publishes ports 3000, 8000, 8080 and 10000-10100 to `localhost`. |
-| 3 | Builds the 5 images inside minikube (`minikube image build`). |
-| 4 | Creates the Secret `db-secret` and the ConfigMap `db-schema` (from `schema.sql`). |
-| 5 | Applies `k8s/db.yaml` and `k8s/kafka.yaml` and waits for them. |
-| 6 | Applies `k8s/`, restarts the 8 Deployments built from this repo (the images are `:latest` with `imagePullPolicy: Never`, so a rebuild needs a restart) and waits for each. |
-| 7 | Smoke test: `/status` and `/instances` through the gateway. |
+| 3 | Removes old instances (`kubectl delete pod,svc -l aurelius.instance`) and loads `hashicorp/http-echo` into minikube (`docker pull` + `minikube image load`). |
+| 4 | Builds the 5 images inside minikube (`minikube image build`). |
+| 5 | Creates the Secret `db-secret` and the ConfigMap `db-schema` (from `schema.sql`). |
+| 6 | Applies `k8s/db.yaml` and `k8s/kafka.yaml` and waits for them. |
+| 7 | Applies `k8s/`, restarts the 8 Deployments built from this repo (the images are `:latest` with `imagePullPolicy: Never`, so a rebuild needs a restart) and waits for each. |
+| 8 | Smoke test: `/status` and `/instances` through the gateway. |
 
-- From scratch (no cluster, no images) it took 2m44s. With the cluster and the images already there it took 22.7s.
+- From scratch (no cluster, no images) it took 2m44s. With the cluster and the images already there it took 22.7s, and 19.5s once the instance image step was added.
 - The published ports are fixed when the cluster is created. To change them: `minikube delete`, edit the `minikube start` command in `setup.sh`, run it again.
 - Port 9000 is blocked on this Windows host, so gRPC is not published. See [grpcurl tests](#grpcurl-tests).
 - `schema.sql` only runs on an empty database volume. After changing it, delete the volume (see [How to kill it](#how-to-kill-it)).
-- Right after the script, the smoke test's `/instances` call can answer `504` once (seen on the from-scratch run): nginx still holds the addresses of pods that were replaced in the same restart. Repeating the call answers `[]`.
+- Right after the script, the smoke test's `/instances` call can answer `504` once (seen on the from-scratch run and on the 19.5s run): nginx still holds the addresses of pods that were replaced in the same restart. Repeating the call answers `[]`. The same happens to the first create after a backend rollout: it can answer `502` once.
+- The instance image is loaded with `minikube image load` because the minikube node could not reach Docker Hub on 2026-12-01 (`minikube image pull` left nothing in the node). It reached it again later that day (`curl` to `auth.docker.io` from `minikube ssh`: `200` in 0.17s).
 - After `minikube stop` and `minikube start` the pods come back by themselves: `start` returned after 43s and all 18 pods were Ready 74s later. Backends, events and nginx restart about 3 times meanwhile, because they start before the database and Kafka.
 
 ## How to kill it
-Take the app down and keep the cluster (this also deletes the database volume, so the data is gone):
+Take the app down and keep the cluster (this also deletes the database volume, so the data is gone). Instances are not in `k8s/`, so delete them first:
 
 ```bash
+kubectl delete pod,svc -l aurelius.instance
 kubectl delete -f k8s/
 kubectl delete secret db-secret
 kubectl delete configmap db-schema
@@ -46,6 +49,8 @@ Pause the whole cluster, or delete it with everything in it:
 minikube stop
 minikube delete
 ```
+
+Checked with 2 live instances: the first command deleted both pods and both Services. It does not touch the database, so the rows stay `active` (and count towards the maximum of 5) until they expire or you destroy them in the UI.
 
 `minikube start` brings a stopped cluster back with its ports. `bash setup.sh` after a `minikube delete` creates it again.
 
@@ -72,10 +77,17 @@ minikube delete
         |                             +--> events-history x2 pods (group history-service)
         +-----------------------------+--> events-audit   x2 pods (group audit-service)
 
+  backend-post / backend-put --> Kubernetes API (ServiceAccount instance-manager)
+                                      |  create / delete
+                                      v
+  aurelius-instance-<id>: Pod (http-echo :5678) + Service LoadBalancer, nodePort <port> in 10000-10100
+        ^
+        +-- browser --> localhost:<port>   (published by minikube --ports)
+
  pods Ready = readiness probe gRPC 5s/2s on the 3 backends. No Consul, no Docker socket.
 ```
 
-10 Deployments, 18 pods, 7 images (5 built from this repo, plus `postgres:16-alpine` and `apache/kafka:3.8.0`).
+10 Deployments, 18 pods, 8 images (5 built from this repo, plus `postgres:16-alpine`, `apache/kafka:3.8.0` and `hashicorp/http-echo` for the instances). Each live instance adds 1 Pod and 1 Service (up to 5), created at runtime and not part of `k8s/`.
 
 ## Modules
 
@@ -84,12 +96,12 @@ minikube delete
 | Frontend | Deployment `frontend` (1 pod), NodePort 8080 | Static HTML + nginx, two pages: challenges (`/`) and admin (`/admin.html`). See [Frontend](#frontend). |
 | Gateway + load balancer | Deployment `nginx-gateway` (1 pod), NodePort 8000 (HTTP) and 30900 (gRPC, not published) | Plain nginx with `nginx-gateway/nginx.conf`. Port 8000 serves the REST API, port 9000 balances gRPC. |
 | API service | Deployment `api-service` (1 pod), ClusterIP 8080 | Receives the frontend's REST calls and calls the backends over gRPC through `nginx-gateway:9000`. MVC. |
-| Backends | Deployments `backend-get`, `backend-post`, `backend-put` (3 pods each), headless Services of the same name | gRPC on port 50051. One image, role set by `ROLE`, worker id set to the pod name. post and put publish events to Kafka. MVC. |
+| Backends | Deployments `backend-get`, `backend-post`, `backend-put` (3 pods each), headless Services of the same name | gRPC on port 50051. One image, role set by `ROLE`, worker id set to the pod name. post and put publish events to Kafka. post and put also call the Kubernetes API through `backend/kubex` (ServiceAccount `instance-manager`). MVC. |
 | Message broker | Deployment `kafka` (1 pod), ClusterIP 9092 | Apache Kafka 3.8, single node, KRaft (no Zookeeper). No volume. Only reachable inside the cluster, as `kafka:9092`. |
 | Events service | Deployments `events-audit` and `events-history` (2 pods each) | Kafka consumers. One image, role set by `ROLE`: `audit` logs every event, `history` writes it to `instance_history`. MVC. |
 | Database | Deployment `db` (1 pod), PVC `db-data` (1Gi), ClusterIP 5432 | Tables created from `schema.sql` (ConfigMap `db-schema`) on first start. Credentials in the Secret `db-secret`. Seeds 6 challenges, no instances. |
-| Manifests | `k8s/` | One YAML per component: `db`, `kafka`, `backend`, `events`, `api-service`, `nginx-gateway`, `frontend`. |
-| Instances | (none yet) | See [Instances](#instances). |
+| Manifests | `k8s/` | One YAML per component: `db`, `kafka`, `backend`, `events`, `api-service`, `nginx-gateway`, `frontend`, plus `rbac` (ServiceAccount, Role and RoleBinding `instance-manager`). |
+| Instances | One Pod + one Service `aurelius-instance-<id>` each, created at runtime | See [Instances](#instances). |
 
 ## gRPC
 
@@ -118,7 +130,54 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD:/src" -w /src golang:1.27-alpine sh 
 
 ## Instances
 
-In this version creating an instance answers `500 Failed to start container` and the row is rolled back (`SELECT count(*) FROM instances` stays `0`): the backends no longer have a Docker socket. Instances move to Kubernetes in the next version, and this section is rewritten then.
+post and put create and delete instances by calling the Kubernetes API with raw HTTP (`backend/kubex`, no client-go), authenticated with the token of the ServiceAccount `instance-manager`. The token is read from its file on every request (it rotates) and TLS is checked against the ServiceAccount's CA.
+
+Per instance (namespace `default`):
+
+| Object | Name | What it is |
+|---|---|---|
+| Pod | `aurelius-instance-<id>` | `hashicorp/http-echo:latest`, `-text=Hello from <challenge name>`, port 5678, `imagePullPolicy: IfNotPresent`, label `aurelius.instance=<id>`. |
+| Service | `aurelius-instance-<id>` | `type: LoadBalancer`, `port` = `nodePort` = the instance's port (10000-10100), `targetPort: 5678`, same label as selector. |
+
+Inspect them: `kubectl get pod,svc -l aurelius.instance`. `EXTERNAL-IP` stays `<pending>` forever because there is no `minikube tunnel`. That is normal: traffic enters through the `nodePort`, and `minikube start --ports` publishes 10000-10100 on `localhost`.
+
+| Action | What happens | Measured |
+|---|---|---|
+| Create | The database picks the lowest free port in 10000-10100. The post pod creates the Pod and the Service and polls the Pod every 500 ms until it is Ready (30s timeout). Then it publishes `instances.created`. If anything fails, or the 30s pass, it deletes the Pod and the Service and the row and answers `500 Failed to start container`. | 792, 796, 1282, 1289 and 1296 ms (5 creates). |
+| Link answers | The create answers when the Pod is Ready, not when the port is open. | First `200` on the port 370, 385 and 668 ms after the create answered. In one other run `curl` right after the answer got nothing. |
+| Renew | `expires_at = now + 3600s`, only active, at most 5 times. The Pod is not touched. | |
+| Inactive / Destroy | Deletes the Service, then the Pod (`gracePeriodSeconds=5`), then sets the row inactive and publishes `instances.status-updated`. A `404` from Kubernetes counts as success. Inactive is final. | The API answered in 273-316 ms. The Pod and the Service were gone 0.9-1.2s after the request (measured by polling `kubectl`, so an upper bound). For a moment the Pod shows `Error` while it terminates. |
+| Auto-clean | Every 10s each of the 3 put pods looks for expired active instances and removes them like Inactive, without publishing an event. | 1s, 2.3s and 6s after forcing `expires_at` (at most 10s). |
+| Maximum | 5 active instances, counted in the database. The 6th answers `500 Max container count exceeded`. | |
+| Ports | After destroying the instance on 10000, the next create got 10000 again. | |
+
+Permissions (`k8s/rbac.yaml`, Role `instance-manager`, only post and put use the ServiceAccount):
+
+| Resource | Verbs granted | Used by `kubex` for |
+|---|---|---|
+| `pods` | `create`, `get`, `delete`, `list` | `create` the Pod, `get` to poll Ready, `delete` it. |
+| `services` | `create`, `get`, `delete`, `list` | `create` and `delete` the Service. |
+
+`list` on both and `get` on `services` are granted but the code does not call them. `kubectl auth can-i create deployments --as=system:serviceaccount:default:instance-manager` answers `no`.
+
+Failure tests (one run each):
+
+| Test | Result |
+|---|---|
+| `kubectl delete rolebinding instance-manager`, then create | `500 Failed to start container` in 260 ms. The logs show `403 ... cannot create resource "pods"`, and then another `403` when the rollback tried to delete the Service. The row was removed and the number of active rows did not change. |
+| Same, then set an active instance inactive | `500 Failed to remove container`, the row stays `active`. |
+| Same, then force an instance to expire | The 3 put pods each logged `Failed to remove container ... 403` every 10s (10 lines in 34s) and the row stayed `active`. After `kubectl apply -f k8s/rbac.yaml` it became `inactive` 5s later, and a create answered `200` again. |
+| `kubectl delete pod aurelius-instance-N` by hand | The link stops answering (`curl` exit 52), the Service stays and the row stays `active`. Destroy in the UI then works (the `404` of the Pod counts as success): the Service is deleted and the row is `inactive`. |
+| 3 instances forced to expire at once | All 3 were cleaned in the same tick, logged by one put pod. In the 3 forced expiries only one put pod ever logged each instance, so no duplicate removal was seen. With the Docker version the second pod logged `409`. That can still happen if two pods tick close together, because the 3 tickers are not synchronized. |
+| 5 active + a 6th | `500 Max container count exceeded`, in `curl` and in the modal. |
+
+Not tested: the 30s Ready timeout (it needs the image missing from the node), and a Pod whose container dies by itself (`restartPolicy: Always`, so Kubernetes restarts it, which Docker did not).
+
+Limits:
+
+- Rows and Pods are not reconciled. Deleting a Pod by hand, or `kubectl delete pod,svc -l aurelius.instance`, leaves the row `active` until it expires or is destroyed.
+- The maximum of 5 is a count followed by an insert, not atomic. Not reproduced.
+- Failed creates leave gaps in the id sequence.
 
 ## Frontend
 
@@ -140,7 +199,7 @@ Writes stay synchronous over gRPC. After the database write succeeds, the backen
 
 | Topic | Published by | Partitions | Key | Payload |
 |---|---|---|---|---|
-| `instances.created` | post backends, after `CreateInstance` and its container is running | 3 | instance id | `InstanceEvent` (JSON) |
+| `instances.created` | post backends, after `CreateInstance` and its Pod is Ready | 3 | instance id | `InstanceEvent` (JSON) |
 | `instances.status-updated` | put backends, after `UpdateStatus` set an instance inactive | 3 | instance id | `InstanceEvent` (JSON) |
 
 Same key, same partition, so all events of one instance are consumed in order. Reads don't publish anything, and a failed write (e.g. `NotFound`) doesn't either.
@@ -192,7 +251,7 @@ MSYS_NO_PATHCONV=1 kubectl exec deploy/kafka -- /opt/kafka/bin/kafka-console-con
 kubectl exec deploy/db -- psql -U adm1n -d aurelius -c "SELECT instance_id, event_type, status, worker_id, occurred_at FROM instance_history ORDER BY occurred_at"
 ```
 
-Since creating instances doesn't work yet, produce an event by hand (the key is the instance id, before the first `:`):
+Creating or destroying an instance in the UI produces events by itself. To produce one by hand (the key is the instance id, before the first `:`):
 
 ```bash
 WORKER=$(kubectl get pods -l app=backend-post -o jsonpath='{.items[0].metadata.name}')
@@ -309,7 +368,7 @@ grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.interna
 
 Cut after 2 of the 6 challenges.
 
-Tests 3 to 9 need a live instance, which this version can't create. Their outputs are from the previous version (instances as Docker containers, workers 1 and 2) and were not rerun. They are redone in the next version.
+Tests 3 to 9 need a live instance, so run them in order on a database without instances: the commands use `"id": 1`.
 
 ### 3. CreateInstance
 
@@ -322,12 +381,12 @@ grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"challenge_id"
   "name": "Echo Chamber",
   "status": "active",
   "port": 10000,
-  "expiresAt": "2026-10-30T03:04:55Z",
+  "expiresAt": "2026-12-01T17:18:28Z",
   "challengeId": 1
 }
 ```
 
-`curl -s localhost:10000` answers `Hello from Echo Chamber`. grpcurl hides fields with their zero value, like `renewCount: 0`.
+`curl -s localhost:10000` answers `Hello from Echo Chamber`, but a `curl` sent right after the create answered nothing here: the port opens about half a second after the Pod is Ready. grpcurl hides fields with their zero value, like `renewCount: 0`.
 
 ### 4. GetInstance, showing the worker that answered
 
@@ -337,9 +396,9 @@ grpcurl -plaintext -v -import-path /proto -proto instance.proto -d '{"id": 1}' h
 ```
 Response headers received:
 content-type: application/grpc
-date: Fri, 30 Oct 2026 02:04:57 GMT
-server: nginx/1.31.6
-x-worker-id: 2
+date: Tue, 01 Dec 2026 16:18:29 GMT
+server: nginx/1.31.10
+x-worker-id: backend-get-576985d56-2dlsv
 
 Response contents:
 {
@@ -347,12 +406,12 @@ Response contents:
   "name": "Echo Chamber",
   "status": "active",
   "port": 10000,
-  "expiresAt": "2026-10-30T03:04:55Z",
+  "expiresAt": "2026-12-01T17:18:28Z",
   "challengeId": 1
 }
 ```
 
-Run it again and `x-worker-id` alternates between 1 and 2.
+Run it again and `x-worker-id` changes between the 3 get pods (the next two runs answered `backend-get-576985d56-9rz2j` and `backend-get-576985d56-2dlsv`).
 
 ### 5. ListInstances
 
@@ -367,7 +426,7 @@ grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.interna
       "name": "Echo Chamber",
       "status": "active",
       "port": 10000,
-      "expiresAt": "2026-10-30T03:04:55Z",
+      "expiresAt": "2026-12-01T17:18:28Z",
       "challengeId": 1
     }
   ]
@@ -385,13 +444,13 @@ grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host
   "name": "Echo Chamber",
   "status": "active",
   "port": 10000,
-  "expiresAt": "2026-10-30T03:04:58Z",
+  "expiresAt": "2026-12-01T17:18:32Z",
   "renewCount": 1,
   "challengeId": 1
 }
 ```
 
-### 7. UpdateStatus to inactive (put calls get, then removes the container)
+### 7. UpdateStatus to inactive (put calls get, then removes the Service and the Pod)
 
 ```bash
 grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "status": "inactive"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
@@ -402,13 +461,13 @@ grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "stat
   "name": "Echo Chamber",
   "status": "inactive",
   "port": 10000,
-  "expiresAt": "2026-10-30T03:04:58Z",
+  "expiresAt": "2026-12-01T17:18:32Z",
   "renewCount": 1,
   "challengeId": 1
 }
 ```
 
-The put backend that answered logs `Instance 1 exists, checked by read worker [2]` and `Instance 1 inactive, container removed` (`docker logs backend-put-2`). `aurelius-instance-1` is gone from `docker ps -a`.
+The put pod that answered logs `Instance 1 exists, checked by read worker [backend-get-576985d56-2dlsv]` and `Instance 1 inactive, container removed` (`kubectl logs -l app=backend-put --prefix`). `kubectl get pod,svc -l aurelius.instance=1` is empty about a second later (right after the answer the Pod can still show `Error` while it terminates).
 
 ### 8. Reactivating or renewing an inactive instance
 
@@ -498,4 +557,50 @@ Failed to list services: server does not support the reflection API
 
 ## Demo
 
-The demo is rewritten in the next version, when instances move to Kubernetes.
+Timings were measured on this cluster, one run each unless said otherwise. The commands run from the root of the project in Git Bash.
+
+1. Open <http://localhost:8080>. There are 6 challenge cards.
+2. Click **Echo Chamber**, then **Launch an instance**. The modal shows the id, the link, the port, the time left and `0/5`. Creating took 0.8-1.3s (5 creates).
+3. `curl -s localhost:10000` answers `Hello from Echo Chamber`. Right after the create answered, the first `200` came 0.4-0.7s later.
+4. Open **Admin**. The instance is listed with its link, and "Workers that answered" shows pod names (`backend-post-...`, `backend-get-...`).
+5. `kubectl get pod,svc -l aurelius.instance -o wide` shows the Pod `Running 1/1` and the Service `LoadBalancer` with `EXTERNAL-IP <pending>` and `10000:10000/TCP`.
+6. Click **Renew this instance**. It shows `1/5` and the time goes back to 59m.
+7. Click **Destroy this instance**. The modal goes back to "Launch an instance". The API answered in 280 ms, the Pod and the Service were gone 1.2s later and `curl -s localhost:10000` fails (exit 52).
+8. Launch 5 different challenges, then a 6th: the modal shows `500 Max container count exceeded`. `kubectl get svc -l aurelius.instance` lists the 5 Services, on ports 10000-10004.
+9. Force an expiry, using the id of one of your instances:
+   ```bash
+   MSYS_NO_PATHCONV=1 kubectl exec deploy/db -- psql -U adm1n -d aurelius -c "UPDATE instances SET expires_at = now() WHERE id = 3"
+   ```
+   The row became `inactive` and its Pod and Service were gone 2.3s later (1s and 6s in two other runs, at most 10s). One put pod logged `Instance 3 expired, container removed`.
+10. Delete a get pod while something keeps calling the API:
+    ```bash
+    POD=$(kubectl get pods -l app=backend-get -o jsonpath='{.items[0].metadata.name}')
+    kubectl delete pod $POD --wait=false
+    kubectl get pods -l app=backend-get
+    ```
+    The 3 pods were Ready again after 1.8s. In a loop of 100 `curl /instances` calls every 0.2s all answered `200`, and 3 of them took 1.2s (`grpc_connect_timeout 1s` failing over from the dead address).
+11. Scale get to 0 and back:
+    ```bash
+    kubectl scale deploy/backend-get --replicas=0
+    sleep 12
+    curl -s -o /dev/null -w "%{http_code} in %{time_total}s\n" localhost:8000/instances
+    kubectl scale deploy/backend-get --replicas=3
+    ```
+    With get at 0, `/instances` answered `502` in 0.22s. After scaling back, the first `200` came 4.4s later.
+12. Scale api-service to 0 and back:
+    ```bash
+    kubectl scale deploy/api-service --replicas=0
+    curl -s -o /dev/null -w "%{http_code} in %{time_total}s\n" localhost:8000/instances
+    kubectl scale deploy/api-service --replicas=1
+    ```
+    `502` in 0.21s. After scaling back, the first `200` came 0.7s later.
+13. `kubectl logs -l app=events-audit --prefix --tail=3`. Each event shows up in one of the two audit pods, for example `[audit] instances.created instance=4 name="Port Hopper" status=active by worker backend-post-644dd7f8b4-cd7qz (partition=1 offset=6)`.
+14. Query `instance_history` (see [Inspecting it](#inspecting-it)). The same events are there (13 rows in this run): created and inactive events, with the pod name as `worker_id`. Auto-clean (step 9) publishes nothing.
+15. Stop history, create instances, bring it back:
+    ```bash
+    kubectl scale deploy/events-history --replicas=0
+    for ch in 1 2 3; do curl -s -X POST localhost:8000/instance/create -H 'Content-Type: application/json' -d "{\"challenge_id\":$ch}"; done
+    kubectl scale deploy/events-history --replicas=2
+    ```
+    With history at 0 and 3 instances created, `instance_history` stayed at 13 rows. Once it was back at 2 pods it reached 16 rows in 0.65s.
+16. Clean up: `kubectl delete pod,svc -l aurelius.instance` removes the Pods and Services and leaves their rows `active` until they expire, so destroy them in the UI first (see [How to kill it](#how-to-kill-it)).
