@@ -19,13 +19,15 @@ Then open <http://localhost:8080>.
 | 1 | Checks that `docker`, `minikube` and `kubectl` exist and docker is running. |
 | 2 | If `minikube status` fails, creates the cluster (6 GB, 4 CPUs) and publishes ports 3000, 8000, 8080 and 10000-10100 to `localhost`. |
 | 3 | Removes old instances (`kubectl delete pod,svc -l aurelius.instance`) and loads `hashicorp/http-echo` into minikube (`docker pull` + `minikube image load`). |
-| 4 | Builds the 5 images inside minikube (`minikube image build`). |
-| 5 | Creates the Secret `db-secret` and the ConfigMap `db-schema` (from `schema.sql`). |
-| 6 | Applies `k8s/db.yaml` and `k8s/kafka.yaml` and waits for them. |
-| 7 | Applies `k8s/`, restarts the 8 Deployments built from this repo (the images are `:latest` with `imagePullPolicy: Never`, so a rebuild needs a restart) and waits for each. |
-| 8 | Smoke test: `/status` and `/instances` through the gateway. |
+| 4 | Runs `certs.sh` if `certs/ca.crt` does not exist, and creates the Secrets `grpc-server-secret` and `grpc-client-secret` from `certs/` (see [mTLS](#mtls)). |
+| 5 | Builds the 5 images inside minikube (`minikube image build`). |
+| 6 | Creates the Secret `db-secret` and the ConfigMap `db-schema` (from `schema.sql`). |
+| 7 | Applies `k8s/db.yaml` and `k8s/kafka.yaml` and waits for them. |
+| 8 | Applies `k8s/`, restarts the 8 Deployments built from this repo (the images are `:latest` with `imagePullPolicy: Never`, so a rebuild needs a restart) and waits for each. |
+| 9 | Smoke test: `/status` and `/instances` through the gateway. |
 
-- From scratch (no cluster, no images) it took 2m44s. With the cluster and the images already there it took 22.7s, and 19.5s once the instance image step was added.
+- From scratch (no cluster, no images) it took 2m44s. With the cluster and the images already there it took 22.7s, and 19.5s once the instance image step was added. With the certificate step it took 19.8s, creating `certs/` from nothing.
+- `certs/` holds the CA and the private keys. It is in `.gitignore` and is never committed. Each machine generates its own.
 - The published ports are fixed when the cluster is created. To change them: `minikube delete`, edit the `minikube start` command in `setup.sh`, run it again.
 - Port 9000 is blocked on this Windows host, so gRPC is not published. See [grpcurl tests](#grpcurl-tests).
 - `schema.sql` only runs on an empty database volume. After changing it, delete the volume (see [How to kill it](#how-to-kill-it)).
@@ -39,7 +41,7 @@ Take the app down and keep the cluster (this also deletes the database volume, s
 ```bash
 kubectl delete pod,svc -l aurelius.instance
 kubectl delete -f k8s/
-kubectl delete secret db-secret
+kubectl delete secret db-secret grpc-server-secret grpc-client-secret
 kubectl delete configmap db-schema
 ```
 
@@ -52,25 +54,27 @@ minikube delete
 
 Checked with 2 live instances: the first command deleted both pods and both Services. It does not touch the database, so the rows stay `active` (and count towards the maximum of 5) until they expire or you destroy them in the UI.
 
+`certs/` stays on disk, and `setup.sh` reuses it (delete the folder to get new certificates).
+
 `minikube start` brings a stopped cluster back with its ports. `bash setup.sh` after a `minikube delete` creates it again.
 
 ## Architecture
 
 ```
  browser --> localhost:8080 --> frontend              NodePort 8080, static pages
-         --> localhost:8000 --> nginx-gateway         NodePort 8000, reverse proxy, CORS
+         --> localhost:8000 --> nginx-gateway         NodePort 8000, reverse proxy, CORS (HTTP, no TLS)
                                       |
                                       v
                                 api-service:8080      REST -> gRPC
-                                      |  gRPC
+                                      |  gRPC, mTLS (1)
                                       v
-                                nginx-gateway:9000    grpc_pass, 1s connect timeout
-                                      |  headless Services, resolved with `resolve`
+                                nginx-gateway:9000    mTLS in, grpc_pass grpcs://, 1s connect timeout
+                                      |  mTLS (2), headless Services, resolved with `resolve`
         +-----------------------------+-----------------------------+
         v                             v                             v
-  backend-get  x3 pods         backend-post x3 pods          backend-put x3 pods     :50051
-        |                             |  (publish)                  |  (publish)
-        |                             |        (put calls get through :9000)
+  backend-get  x3 pods         backend-post x3 pods          backend-put x3 pods     :50051 (mTLS)
+        |                             |  (publish)                  |  (publish)     :50052 (health, plain)
+        |                             |        (put calls get through :9000, mTLS (3))
         v                             v                             v
   db:5432 (PVC db-data)         kafka:9092  (instances.created, instances.status-updated)
         ^                             |
@@ -84,7 +88,9 @@ Checked with 2 live instances: the first command deleted both pods and both Serv
         ^
         +-- browser --> localhost:<port>   (published by minikube --ports)
 
- pods Ready = readiness probe gRPC 5s/2s on the 3 backends. No Consul, no Docker socket.
+ mTLS (TLS 1.3, client certificate required): (1) api-service -> nginx :9000, (2) nginx -> backends :50051,
+ (3) backend-put -> nginx :9000. Everything else (HTTP on :8000, Postgres, Kafka) is plain text.
+ pods Ready = readiness probe gRPC 5s/2s on port 50052 of the 3 backends (plain-text health server). No Consul, no Docker socket.
 ```
 
 10 Deployments, 18 pods, 8 images (5 built from this repo, plus `postgres:16-alpine`, `apache/kafka:3.8.0` and `hashicorp/http-echo` for the instances). Each live instance adds 1 Pod and 1 Service (up to 5), created at runtime and not part of `k8s/`.
@@ -94,12 +100,13 @@ Checked with 2 live instances: the first command deleted both pods and both Serv
 | Module | Kubernetes object(s) | Notes |
 |---|---|---|
 | Frontend | Deployment `frontend` (1 pod), NodePort 8080 | Static HTML + nginx, two pages: challenges (`/`) and admin (`/admin.html`). See [Frontend](#frontend). |
-| Gateway + load balancer | Deployment `nginx-gateway` (1 pod), NodePort 8000 (HTTP) and 30900 (gRPC, not published) | Plain nginx with `nginx-gateway/nginx.conf`. Port 8000 serves the REST API, port 9000 balances gRPC. |
-| API service | Deployment `api-service` (1 pod), ClusterIP 8080 | Receives the frontend's REST calls and calls the backends over gRPC through `nginx-gateway:9000`. MVC. |
-| Backends | Deployments `backend-get`, `backend-post`, `backend-put` (3 pods each), headless Services of the same name | gRPC on port 50051. One image, role set by `ROLE`, worker id set to the pod name. post and put publish events to Kafka. post and put also call the Kubernetes API through `backend/kubex` (ServiceAccount `instance-manager`). MVC. |
+| Gateway + load balancer | Deployment `nginx-gateway` (1 pod), NodePort 8000 (HTTP) and 30900 (gRPC, not published) | Plain nginx with `nginx-gateway/nginx.conf`. Port 8000 serves the REST API (HTTP), port 9000 balances gRPC and needs a client certificate. |
+| API service | Deployment `api-service` (1 pod), ClusterIP 8080 | Receives the frontend's REST calls and calls the backends over gRPC (mTLS) through `nginx-gateway:9000`. MVC. |
+| Backends | Deployments `backend-get`, `backend-post`, `backend-put` (3 pods each), headless Services of the same name | gRPC with mTLS on port 50051, plain-text health on 50052. One image, role set by `ROLE`, worker id set to the pod name. post and put publish events to Kafka. post and put also call the Kubernetes API through `backend/kubex` (ServiceAccount `instance-manager`). MVC. |
 | Message broker | Deployment `kafka` (1 pod), ClusterIP 9092 | Apache Kafka 3.8, single node, KRaft (no Zookeeper). No volume. Only reachable inside the cluster, as `kafka:9092`. |
 | Events service | Deployments `events-audit` and `events-history` (2 pods each) | Kafka consumers. One image, role set by `ROLE`: `audit` logs every event, `history` writes it to `instance_history`. MVC. |
 | Database | Deployment `db` (1 pod), PVC `db-data` (1Gi), ClusterIP 5432 | Tables created from `schema.sql` (ConfigMap `db-schema`) on first start. Credentials in the Secret `db-secret`. Seeds 6 challenges, no instances. |
+| Certificates | `certs.sh`, Secrets `grpc-server-secret` and `grpc-client-secret` | Generates `certs/` (CA, server and client certificates). `setup.sh` runs it and creates the Secrets. See [mTLS](#mtls). |
 | Manifests | `k8s/` | One YAML per component: `db`, `kafka`, `backend`, `events`, `api-service`, `nginx-gateway`, `frontend`, plus `rbac` (ServiceAccount, Role and RoleBinding `instance-manager`). |
 | Instances | One Pod + one Service `aurelius-instance-<id>` each, created at runtime | See [Instances](#instances). |
 
@@ -118,7 +125,7 @@ Contract is `proto/instance.proto`, service `aurelius.InstanceService`:
 
 `Instance` is `{id, name, status, port, expires_at, renew_count, challenge_id}`. `Challenge` is `{id, name, description}`.
 
-Each backend only registers the RPC of its role. nginx routes by RPC path (`location /aurelius.InstanceService/GetInstance` -> `get_pool`) with `grpc_pass`. The answering worker comes back in the `x-worker-id` response header.
+Each backend only registers the RPC of its role. nginx routes by RPC path (`location /aurelius.InstanceService/GetInstance` -> `get_pool`) with `grpc_pass`. The answering worker comes back in the `x-worker-id` response header. All of it travels over mTLS, see [mTLS](#mtls).
 
 Communication between services: before updating, `UpdateStatus` and `RenewInstance` call `GetInstance` on the get service through `nginx-gateway:9000` to check the instance exists. If it doesn't, it returns `NotFound` without touching the database.
 
@@ -127,6 +134,106 @@ Generated code lives in `backend/proto_gen` and `api-service/proto_gen`. To rege
 ```bash
 MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD:/src" -w /src golang:1.27-alpine sh -c "apk add -q protobuf protobuf-dev make && go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12 && go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest && make generate_proto_code_grpc"
 ```
+
+## mTLS
+
+The three gRPC connections use mTLS (TLS 1.3, both sides present a certificate), like `K8_Lab` in the class repo. One CA signs one server certificate and one client certificate.
+
+| Connection | Client | Server | How |
+|---|---|---|---|
+| (1) api-service -> nginx :9000 | api-service (`grpc.NewClient` with `loadClientTLSCredentials()`) | nginx-gateway | `listen 9000 ssl`, `ssl_verify_client on`, `ssl_protocols TLSv1.3`. |
+| (2) nginx :9000 -> backend pods :50051 | nginx-gateway | the backends (`loadServerTLSCredentials()`, `RequireAndVerifyClientCert`) | `grpc_pass grpcs://<pool>`, `grpc_ssl_verify on`, `grpc_ssl_protocols TLSv1.3`, and `grpc_ssl_name backend-<role>` in each `location`. |
+| (3) backend-put -> nginx :9000 | backend-put (the check of `UpdateStatus` and `RenewInstance`) | nginx-gateway | Same as (1). |
+
+Not encrypted, on purpose (same scope as the class, which only covers gRPC):
+
+| Hop | Why it stays plain |
+|---|---|
+| browser -> nginx :8000 -> api-service:8080 (HTTP) | Out of scope. The browser keeps using `http://localhost:8000`. |
+| backends and history -> Postgres, post / put / events -> Kafka | Out of scope (`sslmode=disable`, `PLAINTEXT` listener). |
+| post and put -> Kubernetes API | Already HTTPS (ServiceAccount token and CA), it is not mTLS. |
+| kubelet -> backends :50052 | The health port. See below. |
+
+nginx ends the mTLS of the client and starts a new one towards the pod: two TLS connections per request. That keeps the `location` per RPC, so the routing to `get_pool`, `post_pool` and `put_pool` did not change. `grpc_ssl_name` is needed because nginx connects to pod IPs and would otherwise verify the certificate against the upstream name (`get_pool`), which is not in the SANs.
+
+| File in `certs/` | CN | SANs | Used by | Secret (keys `tls.crt`, `tls.key`, `ca.crt`) | Mounted at |
+|---|---|---|---|---|---|
+| `ca.crt`, `ca.key` | `MyK8sCA` | | Signs the other two. `ca.crt` is in both Secrets. `ca.key` stays on disk and is in no Secret. | | |
+| `server.crt`, `server.key` | `grpc-server-service` | `nginx-gateway`, `backend-get`, `backend-post`, `backend-put` (each short and `.default.svc.cluster.local`), `localhost`, `host.docker.internal`, `127.0.0.1` | the 3 backends and nginx-gateway (as server) | `grpc-server-secret` | `/etc/ssl/certs/grpc` |
+| `client.crt`, `client.key` | `grpc-client` | none | api-service, backend-put and nginx-gateway (as client) | `grpc-client-secret` | `/etc/ssl/certs/grpc-client` |
+
+- RSA 4096 / 3650 days for the CA, RSA 2048 / 365 days for the other two (the class values). No rotation.
+- Only that the client certificate is signed by the CA is checked. There is no list of allowed CNs, and the three clients share one certificate: anything with a certificate signed by the CA can call any server, including a backend directly.
+- `grpc.NewClient` does not connect when it is created. A wrong client certificate does not stop the pod at start, it fails at the first RPC. The pods exit at start if a certificate file cannot be read (`log.Fatalf` in the code, not tested).
+- The kubelet cannot present a client certificate in a probe, so with `RequireAndVerifyClientCert` a probe on 50051 would never pass. Each backend runs a second gRPC server on `:50052`, without TLS, that only serves `grpc.health.v1` (the same health server as 50051). The readiness probe points to it. The `Service`s only expose 50051.
+- Changed Secrets do not restart pods. To make new certificates (the CA changes too, so all of them must be replaced) run, from the root of the project:
+
+```bash
+bash certs.sh
+kubectl create secret generic grpc-server-secret --from-file=tls.crt=certs/server.crt --from-file=tls.key=certs/server.key --from-file=ca.crt=certs/ca.crt --dry-run=client -o yaml | kubectl apply -f -
+kubectl create secret generic grpc-client-secret --from-file=tls.crt=certs/client.crt --from-file=tls.key=certs/client.key --from-file=ca.crt=certs/ca.crt --dry-run=client -o yaml | kubectl apply -f -
+for deploy in backend-get backend-post backend-put api-service nginx-gateway; do kubectl rollout restart deploy/$deploy; done
+for deploy in backend-get backend-post backend-put api-service nginx-gateway; do kubectl rollout status deploy/$deploy; done
+```
+
+Measured: that took 9s, and `/challenges` and `/instances` answered `200` 15s later. `setup.sh` does the same, because it restarts everything.
+
+### Demo: without a certificate, and with one
+
+Keep the port-forward of [grpcurl tests](#grpcurl-tests) running (`kubectl port-forward svc/nginx-gateway 19000:9000`). `host.docker.internal` is one of the SANs, so grpcurl verifies the server without `-insecure`.
+
+Without a client certificate (only the CA to verify the server):
+
+```bash
+MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD/proto:/proto" -v "$PWD/certs:/certs" fullstorydev/grpcurl -cacert /certs/ca.crt -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListChallenges
+```
+```
+ERROR:
+  Code: Internal
+  Message: unexpected HTTP status code received from server: 400 (Bad Request); transport: received unexpected content-type "text/html"
+```
+
+nginx finishes the TLS 1.3 handshake and then refuses the request with `400` (`ssl_verify_client on`), which is why the client sees an HTTP error and not a TLS one. The access log shows `"POST /aurelius.InstanceService/ListChallenges HTTP/2.0" 400`.
+
+Without TLS at all:
+
+```bash
+MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD/proto:/proto" fullstorydev/grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListChallenges
+```
+```
+Failed to dial target host "host.docker.internal:19000": context deadline exceeded
+```
+
+It takes about 10s, because grpcurl keeps retrying. To see the real reason, add `-e GRPC_GO_LOG_SEVERITY_LEVEL=info` to `docker run` (it prints a lot, the line is `grpc: addrConn.createTransport failed to connect ... error reading server preface: http2: frame too large`).
+
+With the client certificate:
+
+```bash
+MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD/proto:/proto" -v "$PWD/certs:/certs" fullstorydev/grpcurl -cacert /certs/ca.crt -cert /certs/client.crt -key /certs/client.key -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListChallenges
+```
+```
+{
+  "challenges": [
+    {
+      "id": 1,
+      "name": "Echo Chamber",
+      "description": "The server only repeats what it was told. Launch it and see what it says."
+    },
+    ...
+  ]
+}
+```
+
+Cut after 1 of the 6 challenges. The three commands ran one after the other on the same port-forward, which survived the rejected ones.
+
+Measured when it was added (one run each):
+
+| What | Result |
+|---|---|
+| A backend pod directly (port-forward to `deploy/backend-get` 50051), `-cacert` only | Rejected in the handshake: `error reading server preface: remote error: tls: certificate required` (with `GRPC_GO_LOG_SEVERITY_LEVEL=info`; without it, `context deadline exceeded`). With the client certificate: `NotFound` for a missing id. That port-forward died with `broken pipe` after a rejected connection, so restart it for each test. |
+| 50 `GET /challenges` through `localhost:8000`, 3 runs, before (only nginx -> backends encrypted) and after (all 3 connections) | Medians 210.8 / 211.0 / 211.0 ms, max 216.6 ms, before. Medians 209.8 / 210.4 / 210.3 ms, max 220.2 ms, after. |
+| The same 50 calls from inside the cluster (`curl` in the nginx pod to `api-service:8080`), 3 runs, after | Medians 26.8 / 27.1 / 27.0 ms, max 27.9 ms. Before the change the same measure gave 26.8 / 27.2 / 27.3 ms. The ~210 ms of the first rows is the way into minikube from Windows, it is the same before and after. |
+| Switching on the certificates under load (nginx, api-service and put restarted together, a round of `GET /challenges` and `PUT /instance/update-status` on an active instance, 175 rounds in 100s) | `GET /challenges`: `200` every time. `update-status` (it goes through connection (3)): 3 of the 175 failed, one with no answer and two `502`, between 10:54:42 and 10:54:51. The nginx log shows `upstream timed out ... while connecting` to the IPs of the old put pods, no TLS errors. The manifests were applied and then restarted, so nginx rolled twice. |
 
 ## Instances
 
@@ -272,7 +379,7 @@ Kubernetes replaces Consul. Nothing registers itself, and nothing renders the ng
 | Piece | What happens |
 |---|---|
 | Pods | A Deployment creates a ReplicaSet, which keeps 3 pods per role (`kubectl get deploy,rs,pods`). |
-| Health | The readiness probe is a gRPC health check (`grpc.health.v1`, the same server the backends already registered) on port 50051, every 5s with a 2s timeout. Only Ready pods are listed in the Service's EndpointSlice (`kubectl get endpointslices -l kubernetes.io/service-name=backend-get`). |
+| Health | The readiness probe is a gRPC health check (`grpc.health.v1`) on port 50052, the plain-text health port (50051 needs a client certificate, which a probe cannot send), every 5s with a 2s timeout. Only Ready pods are listed in the Service's EndpointSlice (`kubectl get endpointslices -l kubernetes.io/service-name=backend-get`). |
 | Registration | The Services `backend-get`, `backend-post` and `backend-put` are headless (`clusterIP: None`): their DNS name returns one A record per Ready pod. |
 | Discovery | nginx uses `resolver kube-dns.kube-system.svc.cluster.local valid=10s` and `resolve` on each `server backend-<role>.default.svc.cluster.local:50051` line, with a shared `zone`. It re-resolves by itself, so there is no template and no reload. |
 | Dead pod | nginx can keep the address of a pod that is gone for up to 10s (`valid=10s`). `grpc_connect_timeout 1s` makes a request that lands on it fail over to the next pod after about 1.2s. Without it, nginx waited its default 60s and the client gave up first. |
@@ -293,7 +400,7 @@ Failure tests, one run each, with a loop of `curl` calls (about 2.3 requests per
 | 200 requests, 20 in parallel | All `200` in 2.9s, 66 / 67 / 67 across the 3 get pods. |
 | `minikube stop` / `minikube start` | stop 24s, start 43s, then 74s until all 18 pods are Ready. |
 
-The two rows about deleted pods were measured with `grpc_connect_timeout 1s`. The other rows were measured before it was added and not repeated.
+The two rows about deleted pods were measured with `grpc_connect_timeout 1s`. The other rows were measured before it was added and not repeated. None of the rows were repeated after mTLS, except the Demo steps 10, 11 and 12 below.
 
 ## Endpoints
 
@@ -308,7 +415,7 @@ The two rows about deleted pods were measured with `grpc_connect_timeout 1s`. Th
 | GET | `/health` | nginx liveness, answered by nginx |
 | GET | `/status` | nginx connection stats |
 
-gRPC is not published (port 9000 is blocked on this host). Open it with `kubectl port-forward svc/nginx-gateway 19000:9000`, see [grpcurl tests](#grpcurl-tests), and see [gRPC](#grpc) for the contract.
+gRPC is not published (port 9000 is blocked on this host) and it needs a client certificate. Open it with `kubectl port-forward svc/nginx-gateway 19000:9000`, call it with the certificates in `certs/` (see [mTLS](#mtls) and [grpcurl tests](#grpcurl-tests)), and see [gRPC](#grpc) for the contract.
 
 ## grpcurl tests
 
@@ -318,13 +425,13 @@ The gateway's gRPC port is not published to Windows (9000 is blocked), so forwar
 kubectl port-forward svc/nginx-gateway 19000:9000
 ```
 
-Run from the root of the project, in Git Bash. `grpcurl` runs from its Docker image and reaches the forwarded port through `host.docker.internal`. Define it once in the terminal you test from:
+Run from the root of the project, in Git Bash, after `setup.sh` (it creates `certs/`). `grpcurl` runs from its Docker image and reaches the forwarded port through `host.docker.internal`. Define it once in the terminal you test from. It mounts `certs/` and presents the client certificate on every call:
 
 ```bash
-grpcurl() { MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD/proto:/proto" fullstorydev/grpcurl "$@"; }
+grpcurl() { MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD/proto:/proto" -v "$PWD/certs:/certs" fullstorydev/grpcurl -cacert /certs/ca.crt -cert /certs/client.crt -key /certs/client.key "$@"; }
 ```
 
-The server has no reflection, so every call passes the proto file.
+The server has no reflection, so every call passes the proto file. Without the certificates every call is rejected, see [mTLS](#demo-without-a-certificate-and-with-one).
 
 ### 1. Describe the service
 
@@ -343,10 +450,12 @@ service InstanceService {
 }
 ```
 
+This one reads the proto file and does not connect to the server.
+
 ### 2. ListChallenges
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListChallenges
+grpcurl -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListChallenges
 ```
 ```
 {
@@ -373,7 +482,7 @@ Tests 3 to 9 need a live instance, so run them in order on a database without in
 ### 3. CreateInstance
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"challenge_id": 1}' host.docker.internal:19000 aurelius.InstanceService/CreateInstance
+grpcurl -import-path /proto -proto instance.proto -d '{"challenge_id": 1}' host.docker.internal:19000 aurelius.InstanceService/CreateInstance
 ```
 ```
 {
@@ -381,24 +490,24 @@ grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"challenge_id"
   "name": "Echo Chamber",
   "status": "active",
   "port": 10000,
-  "expiresAt": "2026-12-01T17:18:28Z",
+  "expiresAt": "2026-12-01T18:08:00Z",
   "challengeId": 1
 }
 ```
 
-`curl -s localhost:10000` answers `Hello from Echo Chamber`, but a `curl` sent right after the create answered nothing here: the port opens about half a second after the Pod is Ready. grpcurl hides fields with their zero value, like `renewCount: 0`.
+`curl -s localhost:10000` answers `Hello from Echo Chamber` (1s after the create in this run). A `curl` sent right after the create can answer nothing: the port opens about half a second after the Pod is Ready. grpcurl hides fields with their zero value, like `renewCount: 0`.
 
 ### 4. GetInstance, showing the worker that answered
 
 ```bash
-grpcurl -plaintext -v -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
+grpcurl -v -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
 ```
 ```
 Response headers received:
 content-type: application/grpc
-date: Tue, 01 Dec 2026 16:18:29 GMT
+date: Tue, 01 Dec 2026 17:08:03 GMT
 server: nginx/1.31.10
-x-worker-id: backend-get-576985d56-2dlsv
+x-worker-id: backend-get-59b7449b46-sqq7j
 
 Response contents:
 {
@@ -406,17 +515,17 @@ Response contents:
   "name": "Echo Chamber",
   "status": "active",
   "port": 10000,
-  "expiresAt": "2026-12-01T17:18:28Z",
+  "expiresAt": "2026-12-01T18:08:00Z",
   "challengeId": 1
 }
 ```
 
-Run it again and `x-worker-id` changes between the 3 get pods (the next two runs answered `backend-get-576985d56-9rz2j` and `backend-get-576985d56-2dlsv`).
+Run it again and `x-worker-id` changes between the 3 get pods (the next two runs answered `backend-get-59b7449b46-8xh2h` and `backend-get-59b7449b46-9frqk`). The header crosses both TLS connections of nginx.
 
 ### 5. ListInstances
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListInstances
+grpcurl -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListInstances
 ```
 ```
 {
@@ -426,7 +535,7 @@ grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.interna
       "name": "Echo Chamber",
       "status": "active",
       "port": 10000,
-      "expiresAt": "2026-12-01T17:18:28Z",
+      "expiresAt": "2026-12-01T18:08:00Z",
       "challengeId": 1
     }
   ]
@@ -436,7 +545,7 @@ grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.interna
 ### 6. RenewInstance
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/RenewInstance
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/RenewInstance
 ```
 ```
 {
@@ -444,7 +553,7 @@ grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host
   "name": "Echo Chamber",
   "status": "active",
   "port": 10000,
-  "expiresAt": "2026-12-01T17:18:32Z",
+  "expiresAt": "2026-12-01T18:08:05Z",
   "renewCount": 1,
   "challengeId": 1
 }
@@ -453,7 +562,7 @@ grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host
 ### 7. UpdateStatus to inactive (put calls get, then removes the Service and the Pod)
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "status": "inactive"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 1, "status": "inactive"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
 ```
 ```
 {
@@ -461,19 +570,19 @@ grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "stat
   "name": "Echo Chamber",
   "status": "inactive",
   "port": 10000,
-  "expiresAt": "2026-12-01T17:18:32Z",
+  "expiresAt": "2026-12-01T18:08:05Z",
   "renewCount": 1,
   "challengeId": 1
 }
 ```
 
-The put pod that answered logs `Instance 1 exists, checked by read worker [backend-get-576985d56-2dlsv]` and `Instance 1 inactive, container removed` (`kubectl logs -l app=backend-put --prefix`). `kubectl get pod,svc -l aurelius.instance=1` is empty about a second later (right after the answer the Pod can still show `Error` while it terminates).
+The put pod that answered logs `Instance 1 exists, checked by read worker [backend-get-59b7449b46-9frqk]` and `Instance 1 inactive, container removed` (`kubectl logs -l app=backend-put --prefix`). That check is connection (3). `kubectl get pod,svc -l aurelius.instance=1` is empty about a second later (right after the answer the Pod can still show `Error` while it terminates).
 
 ### 8. Reactivating or renewing an inactive instance
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "status": "active"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/RenewInstance
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 1, "status": "active"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/RenewInstance
 ```
 ```
 ERROR:
@@ -487,7 +596,7 @@ ERROR:
 ### 9. Unknown status
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "status": "x"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 1, "status": "x"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
 ```
 ```
 ERROR:
@@ -498,7 +607,7 @@ ERROR:
 ### 10. CreateInstance for a missing challenge
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"challenge_id": 99}' host.docker.internal:19000 aurelius.InstanceService/CreateInstance
+grpcurl -import-path /proto -proto instance.proto -d '{"challenge_id": 99}' host.docker.internal:19000 aurelius.InstanceService/CreateInstance
 ```
 ```
 ERROR:
@@ -509,7 +618,7 @@ ERROR:
 ### 11. GetInstance on a missing instance
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 999999}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 999999}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
 ```
 ```
 ERROR:
@@ -519,10 +628,10 @@ ERROR:
 
 ### 12. UpdateStatus on a missing instance
 
-The `NotFound` comes from the get service, the put service never touches the database or Docker.
+The `NotFound` comes from the get service, the put service never touches the database or Kubernetes.
 
 ```bash
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 999999, "status": "inactive"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 999999, "status": "inactive"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
 ```
 ```
 ERROR:
@@ -535,7 +644,7 @@ ERROR:
 ```bash
 kubectl scale deploy/backend-get --replicas=0
 sleep 12
-grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
+grpcurl -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
 kubectl scale deploy/backend-get --replicas=3
 ```
 ```
@@ -549,11 +658,13 @@ The `sleep` lets nginx drop the old addresses (`valid=10s`). `kubectl rollout st
 ### 14. Without the proto file
 
 ```bash
-grpcurl -plaintext host.docker.internal:19000 list
+grpcurl host.docker.internal:19000 list
 ```
 ```
 Failed to list services: server does not support the reflection API
 ```
+
+The call is authenticated (it carries the certificates through the function above), so this is the server's answer and not a TLS error.
 
 ## Demo
 
@@ -578,7 +689,7 @@ Timings were measured on this cluster, one run each unless said otherwise. The c
     kubectl delete pod $POD --wait=false
     kubectl get pods -l app=backend-get
     ```
-    The 3 pods were Ready again after 1.8s. In a loop of 100 `curl /instances` calls every 0.2s all answered `200`, and 3 of them took 1.2s (`grpc_connect_timeout 1s` failing over from the dead address).
+    The 3 pods were Ready again after 1.8s. In a loop of 100 `curl /instances` calls every 0.2s (run with mTLS), 99 answered `200` and 1 answered `502` after 1.2s: the call that landed on the dead address, cut by `grpc_connect_timeout 1s`. Nothing hung. An earlier run, before mTLS, gave 100 `200` with 3 of them taking 1.2s: it varies from run to run.
 11. Scale get to 0 and back:
     ```bash
     kubectl scale deploy/backend-get --replicas=0
@@ -586,21 +697,29 @@ Timings were measured on this cluster, one run each unless said otherwise. The c
     curl -s -o /dev/null -w "%{http_code} in %{time_total}s\n" localhost:8000/instances
     kubectl scale deploy/backend-get --replicas=3
     ```
-    With get at 0, `/instances` answered `502` in 0.22s. After scaling back, the first `200` came 4.4s later.
+    With get at 0, `/instances` answered `502` in 0.21s. After scaling back, the first `200` came 5.9s later (4.4s before mTLS, one run each).
 12. Scale api-service to 0 and back:
     ```bash
     kubectl scale deploy/api-service --replicas=0
     curl -s -o /dev/null -w "%{http_code} in %{time_total}s\n" localhost:8000/instances
     kubectl scale deploy/api-service --replicas=1
     ```
-    `502` in 0.21s. After scaling back, the first `200` came 0.7s later.
-13. `kubectl logs -l app=events-audit --prefix --tail=3`. Each event shows up in one of the two audit pods, for example `[audit] instances.created instance=4 name="Port Hopper" status=active by worker backend-post-644dd7f8b4-cd7qz (partition=1 offset=6)`.
-14. Query `instance_history` (see [Inspecting it](#inspecting-it)). The same events are there (13 rows in this run): created and inactive events, with the pod name as `worker_id`. Auto-clean (step 9) publishes nothing.
-15. Stop history, create instances, bring it back:
+    `502` in 0.21s. After scaling back, the first `200` came 1.1s later (0.7s before mTLS, one run each).
+13. mTLS, rejected and accepted. With `kubectl port-forward svc/nginx-gateway 19000:9000` running, run the three commands of [Demo: without a certificate, and with one](#demo-without-a-certificate-and-with-one). Without the client certificate nginx answers `400 (Bad Request)`, with `-plaintext` the call times out after about 10s, and with the certificate `ListChallenges` returns the 6 challenges. The frontend keeps working over plain HTTP at the same time (steps 1-9).
+14. Where the certificates are:
+    ```bash
+    kubectl get secret grpc-server-secret grpc-client-secret
+    MSYS_NO_PATHCONV=1 kubectl exec deploy/backend-get -- ls /etc/ssl/certs/grpc
+    kubectl get deploy backend-get -o jsonpath='{.spec.template.spec.containers[0].readinessProbe.grpc.port}'
+    ```
+    Both Secrets have 3 keys, the pod lists `ca.crt`, `tls.crt` and `tls.key`, and the readiness probe is on `50052`.
+15. `kubectl logs -l app=events-audit --prefix --tail=3`. Each event shows up in one of the two audit pods, for example `[audit] instances.created instance=4 name="Port Hopper" status=active by worker backend-post-644dd7f8b4-cd7qz (partition=1 offset=6)`.
+16. Query `instance_history` (see [Inspecting it](#inspecting-it)). The same events are there (13 rows in this run): created and inactive events, with the pod name as `worker_id`. Auto-clean (step 9) publishes nothing.
+17. Stop history, create instances, bring it back:
     ```bash
     kubectl scale deploy/events-history --replicas=0
     for ch in 1 2 3; do curl -s -X POST localhost:8000/instance/create -H 'Content-Type: application/json' -d "{\"challenge_id\":$ch}"; done
     kubectl scale deploy/events-history --replicas=2
     ```
     With history at 0 and 3 instances created, `instance_history` stayed at 13 rows. Once it was back at 2 pods it reached 16 rows in 0.65s.
-16. Clean up: `kubectl delete pod,svc -l aurelius.instance` removes the Pods and Services and leaves their rows `active` until they expire, so destroy them in the UI first (see [How to kill it](#how-to-kill-it)).
+18. Clean up: `kubectl delete pod,svc -l aurelius.instance` removes the Pods and Services and leaves their rows `active` until they expire, so destroy them in the UI first (see [How to kill it](#how-to-kill-it)).
