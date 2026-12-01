@@ -3,85 +3,93 @@
 ## How to run it
 
 ### Prerequisites
-Make sure you have `docker` installed, if not, download it from the [official website](https://www.docker.com/get-started/) and follow it's installation process. After you have confirmed that docker has correctly been installed, proceed.
+- Docker Desktop (minikube runs on top of it, with the docker driver).
+- `minikube` (on Windows: `winget install Kubernetes.minikube`) and `kubectl` (Docker Desktop includes it). Open a new terminal after installing so the PATH sees them.
+- Tested on Windows 11 with Git Bash. Nothing else was tested.
 
-Note: If running docker on linux cli, make sure `docker compose` is also installed
-
-### Linux and MacOS
-#### Option 1:
 Run the following command at the root of the project:
 ```bash
-./setup.sh
+bash setup.sh
 ```
 
-#### Option 2:
-Run the following command at the root of the project: `docker compose up --build -d`.
+Then open <http://localhost:8080>.
 
-### Windows
-Run the following command at the root of the project: `docker compose up --build -d`.
+| Step | What `setup.sh` does |
+|---|---|
+| 1 | Checks that `docker`, `minikube` and `kubectl` exist and docker is running. |
+| 2 | If `minikube status` fails, creates the cluster (6 GB, 4 CPUs) and publishes ports 3000, 8000, 8080 and 10000-10100 to `localhost`. |
+| 3 | Builds the 5 images inside minikube (`minikube image build`). |
+| 4 | Creates the Secret `db-secret` and the ConfigMap `db-schema` (from `schema.sql`). |
+| 5 | Applies `k8s/db.yaml` and `k8s/kafka.yaml` and waits for them. |
+| 6 | Applies `k8s/`, restarts the 8 Deployments built from this repo (the images are `:latest` with `imagePullPolicy: Never`, so a rebuild needs a restart) and waits for each. |
+| 7 | Smoke test: `/status` and `/instances` through the gateway. |
 
-Then open <http://localhost:3000>.
-
-`setup.sh` also removes instance containers left from a previous run and pulls `hashicorp/http-echo`. With plain `docker compose up`, the first create pulls the image itself (~3s instead of ~0.3s).
+- From scratch (no cluster, no images) it took 2m44s. With the cluster and the images already there it took 22.7s.
+- The published ports are fixed when the cluster is created. To change them: `minikube delete`, edit the `minikube start` command in `setup.sh`, run it again.
+- Port 9000 is blocked on this Windows host, so gRPC is not published. See [grpcurl tests](#grpcurl-tests).
+- `schema.sql` only runs on an empty database volume. After changing it, delete the volume (see [How to kill it](#how-to-kill-it)).
+- Right after the script, the smoke test's `/instances` call can answer `504` once (seen on the from-scratch run): nginx still holds the addresses of pods that were replaced in the same restart. Repeating the call answers `[]`.
+- After `minikube stop` and `minikube start` the pods come back by themselves: `start` returned after 43s and all 18 pods were Ready 74s later. Backends, events and nginx restart about 3 times meanwhile, because they start before the database and Kafka.
 
 ## How to kill it
-Instance containers are created by the backends, not by compose, so `docker compose down` doesn't remove them. Run both (works in Git Bash and PowerShell):
+Take the app down and keep the cluster (this also deletes the database volume, so the data is gone):
 
 ```bash
-docker rm -f $(docker ps -aq --filter label=aurelius.instance)
-docker compose down -v
+kubectl delete -f k8s/
+kubectl delete secret db-secret
+kubectl delete configmap db-schema
 ```
 
-If there are no instances, the first command prints `docker: 'docker rm' requires at least 1 argument`. That's fine.
+Pause the whole cluster, or delete it with everything in it:
+
+```bash
+minikube stop
+minikube delete
+```
+
+`minikube start` brings a stopped cluster back with its ports. `bash setup.sh` after a `minikube delete` creates it again.
 
 ## Architecture
 
 ```
-frontend:3000            (challenges and admin pages)
-      |  HTTP/JSON
-      v
- nginx-gateway:8000       (reverse proxy, CORS)
-      |
-      v
- api-service:8080         (REST -> gRPC)
-      |  gRPC
-      v
- nginx-gateway:9000       (gRPC load balancing, upstreams rendered from consul)
-      |
-      +--> get_pool  --> backend-get-1:50051  / backend-get-2:50051
-      +--> post_pool --> backend-post-1:50051 / backend-post-2:50051 --publish--+
-      +--> put_pool  --> backend-put-1:50051  / backend-put-2:50051  --publish--+
-                                    |       (put calls get through :9000)    |
-                                    v                                        v
-                              postgres:5432 <--- events-history-1/2 <--- kafka:9092
-                                                 events-audit-1/2   <---  (instances.created,
-                                                                           instances.status-updated)
+ browser --> localhost:8080 --> frontend              NodePort 8080, static pages
+         --> localhost:8000 --> nginx-gateway         NodePort 8000, reverse proxy, CORS
+                                      |
+                                      v
+                                api-service:8080      REST -> gRPC
+                                      |  gRPC
+                                      v
+                                nginx-gateway:9000    grpc_pass, 1s connect timeout
+                                      |  headless Services, resolved with `resolve`
+        +-----------------------------+-----------------------------+
+        v                             v                             v
+  backend-get  x3 pods         backend-post x3 pods          backend-put x3 pods     :50051
+        |                             |  (publish)                  |  (publish)
+        |                             |        (put calls get through :9000)
+        v                             v                             v
+  db:5432 (PVC db-data)         kafka:9092  (instances.created, instances.status-updated)
+        ^                             |
+        |                             +--> events-history x2 pods (group history-service)
+        +-----------------------------+--> events-audit   x2 pods (group audit-service)
 
- backends register/deregister ---> consul:8500 <--- nginx-gateway watches
-                                   (gRPC health check on every backend)
-
- post / put --- /var/run/docker.sock ---> host docker daemon
-                                              |
-                                              +--> aurelius-instance-1  localhost:10000
-                                              +--> aurelius-instance-2  localhost:10001
-                                              +--> ...  (hashicorp/http-echo, max 5)
+ pods Ready = readiness probe gRPC 5s/2s on the 3 backends. No Consul, no Docker socket.
 ```
 
-16 containers, 8 images, plus up to 5 instance containers outside compose.
+10 Deployments, 18 pods, 7 images (5 built from this repo, plus `postgres:16-alpine` and `apache/kafka:3.8.0`).
 
 ## Modules
 
-| Module | Container(s) | Notes |
+| Module | Kubernetes object(s) | Notes |
 |---|---|---|
-| Frontend | `frontend` | Static HTML + nginx, two pages: challenges (`/`) and admin (`/admin.html`). Port 3000. See [Frontend](#frontend). |
-| Gateway + load balancer | `nginx-gateway` | nginx + consul-template. Config is `nginx-gateway/templates/nginx.conf.ctmpl`. Port 8000 (HTTP) and 9000 (gRPC). |
-| API service | `api-service` | Receives the frontend's REST calls and calls the backends over gRPC through `nginx-gateway:9000`. MVC. |
-| Service discovery | `consul` | Single node, dev mode. Service registry + health checks. UI on port 8500. |
-| Backends | `backend-{get,post,put}-{1,2}` | gRPC on port 50051. One image, role set by `ROLE`, identity set by `INSTANCE_ID`. Register themselves in consul. post and put publish events to Kafka. MVC. |
-| Message broker | `kafka` | Apache Kafka 3.8, single node, KRaft (no Zookeeper). Only reachable inside the compose network, as `kafka:9092`. |
-| Events service | `events-{audit,history}-{1,2}` | Kafka consumers. One image, role set by `ROLE`: `audit` logs every event, `history` writes it to `instance_history`. MVC. |
-| Database | `postgres_db` | Tables created from `schema.sql` on first start. Seeds 6 challenges, no instances. |
-| Instances | `aurelius-instance-<id>` | `hashicorp/http-echo`, created by post and stopped/removed by put through the Docker socket. Not part of compose. See [Instances](#instances). |
+| Frontend | Deployment `frontend` (1 pod), NodePort 8080 | Static HTML + nginx, two pages: challenges (`/`) and admin (`/admin.html`). See [Frontend](#frontend). |
+| Gateway + load balancer | Deployment `nginx-gateway` (1 pod), NodePort 8000 (HTTP) and 30900 (gRPC, not published) | Plain nginx with `nginx-gateway/nginx.conf`. Port 8000 serves the REST API, port 9000 balances gRPC. |
+| API service | Deployment `api-service` (1 pod), ClusterIP 8080 | Receives the frontend's REST calls and calls the backends over gRPC through `nginx-gateway:9000`. MVC. |
+| Backends | Deployments `backend-get`, `backend-post`, `backend-put` (3 pods each), headless Services of the same name | gRPC on port 50051. One image, role set by `ROLE`, worker id set to the pod name. post and put publish events to Kafka. MVC. |
+| Message broker | Deployment `kafka` (1 pod), ClusterIP 9092 | Apache Kafka 3.8, single node, KRaft (no Zookeeper). No volume. Only reachable inside the cluster, as `kafka:9092`. |
+| Events service | Deployments `events-audit` and `events-history` (2 pods each) | Kafka consumers. One image, role set by `ROLE`: `audit` logs every event, `history` writes it to `instance_history`. MVC. |
+| Database | Deployment `db` (1 pod), PVC `db-data` (1Gi), ClusterIP 5432 | Tables created from `schema.sql` (ConfigMap `db-schema`) on first start. Credentials in the Secret `db-secret`. Seeds 6 challenges, no instances. |
+| Manifests | `k8s/` | One YAML per component: `db`, `kafka`, `backend`, `events`, `api-service`, `nginx-gateway`, `frontend`. |
+| Instances | (none yet) | See [Instances](#instances). |
 
 ## gRPC
 
@@ -110,56 +118,7 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD:/src" -w /src golang:1.27-alpine sh 
 
 ## Instances
 
-Every instance is a real container on the host's Docker daemon, next to the compose containers (not inside them). The backends reach the daemon through `/var/run/docker.sock`, mounted in all 6, and call its HTTP API directly (`backend/dockerx`). Inspired by [ctfd-whale](https://github.com/frankli0324/ctfd-whale).
-
-| Action | What happens |
-|---|---|
-| Create | post looks up the challenge (404 `Challenge not found` if it doesn't exist), checks the limit, inserts the row with the challenge's name, the lowest free port in `10000-10100` and `expires_at = now + 1h`, pulls the image if missing, creates and starts `aurelius-instance-<id>` with `-text="Hello from <name>"`. If Docker fails, the container and the row are removed and it returns 500. |
-| Inactive | put checks the instance through get, stops and removes the container, then sets `inactive`. If Docker fails it returns 500 and the instance stays `active`. A container that's already gone counts as removed. |
-| Active | Only valid if it's already active (no change). An inactive instance can't be reactivated, create a new one. |
-| Renew | put sets `expires_at = now + 1h` again and adds 1 to `renew_count`. Only active instances, at most 5 times. |
-| Expire | Both put backends check every 10s for active instances past `expires_at`, and do the same as Inactive. |
-
-| Limit | Value | Where |
-|---|---|---|
-| Max active instances | 5 | `MAX_CONTAINERS` in `docker-compose.yml` |
-| Lifetime | 3600s | `models.Timeout` |
-| Renewals | 5 | `models.MaxRenews` |
-| Ports | 10000-10100, one per active instance | `models.MinPort`/`MaxPort`, `UNIQUE` index on `port` for active rows |
-
-Rejections (`Max container count exceeded`, `Inactive instances cannot be reactivated`, `Inactive instances cannot be renewed`, `Max renewal count exceeded`) return 500. An unknown status returns 400 (`Invalid status`).
-
-```bash
-curl -s -X POST localhost:8000/instance/create -H 'Content-Type: application/json' -d '{"challenge_id": 2}'
-```
-```
-{"id":2,"name":"Port Hopper","status":"active","port":10000,"expires_at":"2026-10-30T03:05:13Z","renew_count":0,"challenge_id":2}
-```
-
-```bash
-curl -s localhost:10000
-```
-```
-Hello from Port Hopper
-```
-
-```bash
-curl -s -X PUT localhost:8000/instance/renew -H 'Content-Type: application/json' -d '{"id": 2}'
-```
-```
-{"id":2,"name":"Port Hopper","status":"active","port":10000,"expires_at":"2026-10-30T03:05:14Z","renew_count":1,"challenge_id":2}
-```
-
-```bash
-docker ps --filter label=aurelius.instance --format '{{.Names}} {{.Ports}}'
-```
-```
-aurelius-instance-2 0.0.0.0:10000->5678/tcp
-```
-
-- The ports are published on `0.0.0.0`, so instances are reachable from your local network.
-- Containers and rows are not reconciled: a container removed by hand leaves its row `active` until it expires or is set inactive.
-- Expiring and renewing don't publish Kafka events.
+In this version creating an instance answers `500 Failed to start container` and the row is rolled back (`SELECT count(*) FROM instances` stays `0`): the backends no longer have a Docker socket. Instances move to Kubernetes in the next version, and this section is rewritten then.
 
 ## Frontend
 
@@ -186,54 +145,96 @@ Writes stay synchronous over gRPC. After the database write succeeds, the backen
 
 Same key, same partition, so all events of one instance are consumed in order. Reads don't publish anything, and a failed write (e.g. `NotFound`) doesn't either.
 
-| Consumer group | Containers | Does |
+| Consumer group | Pods | Does |
 |---|---|---|
-| `audit-service` | `events-audit-1`, `events-audit-2` | Logs every event (`docker logs events-audit-1`). |
-| `history-service` | `events-history-1`, `events-history-2` | Inserts every event in the `instance_history` table. |
+| `audit-service` | `events-audit` (2 pods) | Logs every event (`kubectl logs -l app=events-audit --prefix`). |
+| `history-service` | `events-history` (2 pods) | Inserts every event in the `instance_history` table. |
 
 - Fan-out: both groups subscribe to both topics, so every event reaches audit and history.
-- Queue: inside a group, the 3 partitions of each topic are split between its 2 instances (2 + 1). If one instance stops, the other takes all of them.
+- Queue: inside a group, the 3 partitions of each topic are split between its 2 instances (2 + 1). If one pod stops, the other takes all of them.
 - At-least-once: offsets are committed only after the event is handled, with 3 retries. `instance_history.event_id` is `UNIQUE`, so a redelivered event is ignored (`[history] duplicate event ... ignored`). Audit logs it again.
 - Topics are created by the events service on start (`EnsureTopic`), with 3 partitions.
 - If Kafka is down when a backend publishes, the write still answers OK, the error is logged (`Failed to publish ...`) and the event is lost.
-- If Kafka goes down, the consumers stay up and reconnect, waiting 1s, 2s, 4s... up to 30s between attempts (`Consumer stopped: ..., reconnecting in ...`). Events published after Kafka is back are consumed normally.
+- If Kafka goes down, the consumers stay up and reconnect, waiting 1s, 2s, 4s... up to 30s between attempts (`Consumer stopped: ..., reconnecting in ...`). Events published after Kafka is back are consumed normally, but see the next point.
+- Kafka has no volume. When its pod is recreated all topics are lost (measured: `kubectl scale deploy/kafka --replicas=0` for 40s, then back to `1`). The consumers recreate them with Kafka's default of **1 partition**, and the `audit-service` group came back `Stable` with 2 members and 0 partitions assigned, so it consumed nothing while its pods showed `Running` and 0 restarts. This is a known limit, not fixed. To get the 3 partitions and the 2 + 1 split back:
+
+```bash
+kubectl scale deploy/events-audit deploy/events-history --replicas=0
+kubectl rollout restart deploy/kafka
+kubectl rollout status deploy/kafka
+kubectl scale deploy/events-audit deploy/events-history --replicas=2
+```
 
 `InstanceEvent`:
 
 ```json
-{"event_id": "uuid", "type": "instances.created", "instance_id": 3, "name": "x", "status": "active", "worker_id": "3", "occurred_at": "2026-10-24T00:58:02Z"}
+{"event_id": "uuid", "type": "instances.created", "instance_id": 3, "name": "x", "status": "active", "worker_id": "backend-post-5bb7f4d7c4-ctc2j", "occurred_at": "2026-10-24T00:58:02Z"}
 ```
 
-`instance_history` is created by `schema.sql`, which only runs on an empty volume. If you ran an older version, start with `docker compose down -v`.
+`worker_id` is the name of the pod that published the event, which is why the column is `VARCHAR(64)`. `instance_history` is created by `schema.sql`, which only runs on an empty volume: after changing it, delete the PVC (see [How to kill it](#how-to-kill-it)).
 
 ### Inspecting it
 
-In Git Bash prefix these with `MSYS_NO_PATHCONV=1`, otherwise it rewrites `/opt/kafka/bin`.
+In Git Bash prefix the commands that pass a path with `MSYS_NO_PATHCONV=1`, otherwise it rewrites `/opt/kafka/bin`.
 
 ```bash
 # topics and partitions
-docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe
+MSYS_NO_PATHCONV=1 kubectl exec deploy/kafka -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe
 
-# which instance holds which partition, offsets and lag
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group audit-service
-docker exec kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group history-service
+# which pod holds which partition, offsets and lag
+MSYS_NO_PATHCONV=1 kubectl exec deploy/kafka -- /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group audit-service --members --verbose
+MSYS_NO_PATHCONV=1 kubectl exec deploy/kafka -- /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group history-service --members --verbose
 
-# raw events, with their key
-docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic instances.created --from-beginning --property print.key=true
+# raw events, with their key (stops after 5s without messages, and then prints a TimeoutException: that is just the timeout)
+MSYS_NO_PATHCONV=1 kubectl exec deploy/kafka -- /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic instances.created --from-beginning --property print.key=true --timeout-ms 5000
 
 # history
-docker exec postgres_db psql -U adm1n -d aurelius -c "SELECT instance_id, event_type, status, worker_id, occurred_at FROM instance_history ORDER BY occurred_at"
+kubectl exec deploy/db -- psql -U adm1n -d aurelius -c "SELECT instance_id, event_type, status, worker_id, occurred_at FROM instance_history ORDER BY occurred_at"
+```
+
+Since creating instances doesn't work yet, produce an event by hand (the key is the instance id, before the first `:`):
+
+```bash
+WORKER=$(kubectl get pods -l app=backend-post -o jsonpath='{.items[0].metadata.name}')
+echo "77:{\"event_id\":\"manual-1\",\"type\":\"instance.created\",\"instance_id\":77,\"name\":\"Manual Test\",\"status\":\"active\",\"worker_id\":\"$WORKER\",\"occurred_at\":\"2026-12-01T00:00:00Z\"}" | MSYS_NO_PATHCONV=1 kubectl exec -i deploy/kafka -- /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic instances.created --property parse.key=true --property key.separator=:
+kubectl logs -l app=events-audit --prefix --tail=3
+```
+
+It shows up in one `events-audit` pod and in `instance_history`. Delete the row afterwards:
+
+```bash
+kubectl exec deploy/db -- psql -U adm1n -d aurelius -c "DELETE FROM instance_history WHERE event_id = 'manual-1'"
 ```
 
 ## Service discovery
 
-| Step | What happens |
+Kubernetes replaces Consul. Nothing registers itself, and nothing renders the nginx config.
+
+| Piece | What happens |
 |---|---|
-| Register | On start, each backend registers in consul as service `backend`, tagged with its role (`get`, `post`, `put`), address `INSTANCE_ID:50051`. Retries up to 10 times while consul starts. |
-| Health check | Consul runs a gRPC health check (`grpc.health.v1`) on `INSTANCE_ID:50051` every 5s (2s timeout). Only passing instances are used. |
-| Deregister | On `docker stop` (SIGTERM) the backend deregisters itself before exiting. If it dies without deregistering, consul removes it after 1 minute critical. |
-| Discovery | consul-template watches `get.backend`, `post.backend` and `put.backend`, renders `nginx.conf` and runs `nginx -s reload` on every change. No healthy instances renders a placeholder `server 127.0.0.1:65535 down;` and nginx returns 502. |
-| Resolve | `resolver 127.0.0.11` + `resolve` makes nginx resolve backend names through Docker's DNS at runtime, so a backend that died before consul noticed doesn't break a reload. |
+| Pods | A Deployment creates a ReplicaSet, which keeps 3 pods per role (`kubectl get deploy,rs,pods`). |
+| Health | The readiness probe is a gRPC health check (`grpc.health.v1`, the same server the backends already registered) on port 50051, every 5s with a 2s timeout. Only Ready pods are listed in the Service's EndpointSlice (`kubectl get endpointslices -l kubernetes.io/service-name=backend-get`). |
+| Registration | The Services `backend-get`, `backend-post` and `backend-put` are headless (`clusterIP: None`): their DNS name returns one A record per Ready pod. |
+| Discovery | nginx uses `resolver kube-dns.kube-system.svc.cluster.local valid=10s` and `resolve` on each `server backend-<role>.default.svc.cluster.local:50051` line, with a shared `zone`. It re-resolves by itself, so there is no template and no reload. |
+| Dead pod | nginx can keep the address of a pod that is gone for up to 10s (`valid=10s`). `grpc_connect_timeout 1s` makes a request that lands on it fail over to the next pod after about 1.2s. Without it, nginx waited its default 60s and the client gave up first. |
+| Empty pool | The Service has no records, nginx answers `502` in about 0.2s (an HTML body inside the gRPC error). nginx still starts with all pools empty, it logs `could not be resolved`. |
+
+Failure tests, one run each, with a loop of `curl` calls (about 2.3 requests per second) through `localhost:8000`:
+
+| Test | Measured |
+|---|---|
+| `kubectl delete pod` of one get, post or put pod | The new pod is Ready in 1-2s. With `grpc_connect_timeout 1s`, 3 runs (get twice, put once) gave 5 requests of about 1.2s that still answered and 1 `502` of 1.2s. Before the timeout each delete left 2 requests hanging until curl's 5s limit. |
+| The new get pod's first answer | 12.0s after the delete (8.3s in another run). |
+| `kubectl delete pod --force --grace-period=0` of a get pod | 3 requests of about 1.2s and 1 `502`. The new pod answered after 5.8s. |
+| get at 0 replicas (`kubectl scale deploy/backend-get --replicas=0`) | `502` in 0.2s. Back to 3: first `200` after 8.8s. |
+| api-service at 0 replicas | `502` in 0.2s (the Service has no endpoints, so the connection is refused at once and `proxy_connect_timeout 1s` is never reached). Back to 1: first `200` after 0.9s. |
+| `kubectl rollout restart deploy/nginx-gateway` under load | 1 failed request. |
+| `kubectl delete pod -l app=db` under load | 2 failed requests (a `500` and a 5s hang), no restarts. The data is still there. |
+| Kafka at 0 replicas for 40s | The 4 consumers stay `Running` with 0 restarts and retry after 1s, 2s, 4s, 8s... See [Kafka](#kafka) for what happens when it comes back. |
+| 200 requests, 20 in parallel | All `200` in 2.9s, 66 / 67 / 67 across the 3 get pods. |
+| `minikube stop` / `minikube start` | stop 24s, start 43s, then 74s until all 18 pods are Ready. |
+
+The two rows about deleted pods were measured with `grpc_connect_timeout 1s`. The other rows were measured before it was added and not repeated.
 
 ## Endpoints
 
@@ -248,18 +249,28 @@ docker exec postgres_db psql -U adm1n -d aurelius -c "SELECT instance_id, event_
 | GET | `/health` | nginx liveness, answered by nginx |
 | GET | `/status` | nginx connection stats |
 
-gRPC on `localhost:9000`, see [gRPC](#grpc). Consul UI: <http://localhost:8500/ui>.
+gRPC is not published (port 9000 is blocked on this host). Open it with `kubectl port-forward svc/nginx-gateway 19000:9000`, see [grpcurl tests](#grpcurl-tests), and see [gRPC](#grpc) for the contract.
 
 ## grpcurl tests
 
-Install with `go install github.com/fullstorydev/grpcurl/cmd/grpcurl@latest`. Run from the root of the project, in Git Bash on Windows. The server has no reflection, so every call passes the proto file.
+The gateway's gRPC port is not published to Windows (9000 is blocked), so forward it. Keep this running in a second terminal while you test:
 
-Without installing it, replace `grpcurl` with `MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD/proto:/proto" fullstorydev/grpcurl`, `-import-path proto` with `-import-path /proto`, and `localhost:9000` with `host.docker.internal:9000`.
+```bash
+kubectl port-forward svc/nginx-gateway 19000:9000
+```
+
+Run from the root of the project, in Git Bash. `grpcurl` runs from its Docker image and reaches the forwarded port through `host.docker.internal`. Define it once in the terminal you test from:
+
+```bash
+grpcurl() { MSYS_NO_PATHCONV=1 docker run --rm -v "$PWD/proto:/proto" fullstorydev/grpcurl "$@"; }
+```
+
+The server has no reflection, so every call passes the proto file.
 
 ### 1. Describe the service
 
 ```bash
-grpcurl -import-path proto -proto instance.proto describe aurelius.InstanceService
+grpcurl -import-path /proto -proto instance.proto describe aurelius.InstanceService
 ```
 ```
 aurelius.InstanceService is a service:
@@ -276,7 +287,7 @@ service InstanceService {
 ### 2. ListChallenges
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto localhost:9000 aurelius.InstanceService/ListChallenges
+grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListChallenges
 ```
 ```
 {
@@ -298,10 +309,12 @@ grpcurl -plaintext -import-path proto -proto instance.proto localhost:9000 aurel
 
 Cut after 2 of the 6 challenges.
 
+Tests 3 to 9 need a live instance, which this version can't create. Their outputs are from the previous version (instances as Docker containers, workers 1 and 2) and were not rerun. They are redone in the next version.
+
 ### 3. CreateInstance
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"challenge_id": 1}' localhost:9000 aurelius.InstanceService/CreateInstance
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"challenge_id": 1}' host.docker.internal:19000 aurelius.InstanceService/CreateInstance
 ```
 ```
 {
@@ -319,7 +332,7 @@ grpcurl -plaintext -import-path proto -proto instance.proto -d '{"challenge_id":
 ### 4. GetInstance, showing the worker that answered
 
 ```bash
-grpcurl -plaintext -v -import-path proto -proto instance.proto -d '{"id": 1}' localhost:9000 aurelius.InstanceService/GetInstance
+grpcurl -plaintext -v -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
 ```
 ```
 Response headers received:
@@ -344,7 +357,7 @@ Run it again and `x-worker-id` alternates between 1 and 2.
 ### 5. ListInstances
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto localhost:9000 aurelius.InstanceService/ListInstances
+grpcurl -plaintext -import-path /proto -proto instance.proto host.docker.internal:19000 aurelius.InstanceService/ListInstances
 ```
 ```
 {
@@ -364,7 +377,7 @@ grpcurl -plaintext -import-path proto -proto instance.proto localhost:9000 aurel
 ### 6. RenewInstance
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 1}' localhost:9000 aurelius.InstanceService/RenewInstance
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/RenewInstance
 ```
 ```
 {
@@ -381,7 +394,7 @@ grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 1}' local
 ### 7. UpdateStatus to inactive (put calls get, then removes the container)
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 1, "status": "inactive"}' localhost:9000 aurelius.InstanceService/UpdateStatus
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "status": "inactive"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
 ```
 ```
 {
@@ -400,8 +413,8 @@ The put backend that answered logs `Instance 1 exists, checked by read worker [2
 ### 8. Reactivating or renewing an inactive instance
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 1, "status": "active"}' localhost:9000 aurelius.InstanceService/UpdateStatus
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 1}' localhost:9000 aurelius.InstanceService/RenewInstance
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "status": "active"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/RenewInstance
 ```
 ```
 ERROR:
@@ -415,7 +428,7 @@ ERROR:
 ### 9. Unknown status
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 1, "status": "x"}' localhost:9000 aurelius.InstanceService/UpdateStatus
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1, "status": "x"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
 ```
 ```
 ERROR:
@@ -426,7 +439,7 @@ ERROR:
 ### 10. CreateInstance for a missing challenge
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"challenge_id": 99}' localhost:9000 aurelius.InstanceService/CreateInstance
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"challenge_id": 99}' host.docker.internal:19000 aurelius.InstanceService/CreateInstance
 ```
 ```
 ERROR:
@@ -437,7 +450,7 @@ ERROR:
 ### 11. GetInstance on a missing instance
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 999999}' localhost:9000 aurelius.InstanceService/GetInstance
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 999999}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
 ```
 ```
 ERROR:
@@ -450,7 +463,7 @@ ERROR:
 The `NotFound` comes from the get service, the put service never touches the database or Docker.
 
 ```bash
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 999999, "status": "inactive"}' localhost:9000 aurelius.InstanceService/UpdateStatus
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 999999, "status": "inactive"}' host.docker.internal:19000 aurelius.InstanceService/UpdateStatus
 ```
 ```
 ERROR:
@@ -461,9 +474,10 @@ ERROR:
 ### 13. No healthy backends
 
 ```bash
-docker stop backend-get-1 backend-get-2
-grpcurl -plaintext -import-path proto -proto instance.proto -d '{"id": 1}' localhost:9000 aurelius.InstanceService/GetInstance
-docker start backend-get-1 backend-get-2
+kubectl scale deploy/backend-get --replicas=0
+sleep 12
+grpcurl -plaintext -import-path /proto -proto instance.proto -d '{"id": 1}' host.docker.internal:19000 aurelius.InstanceService/GetInstance
+kubectl scale deploy/backend-get --replicas=3
 ```
 ```
 ERROR:
@@ -471,10 +485,12 @@ ERROR:
   Message: unexpected HTTP status code received from server: 502 (Bad Gateway); transport: received unexpected content-type "text/html"
 ```
 
+The `sleep` lets nginx drop the old addresses (`valid=10s`). `kubectl rollout status deploy/backend-get` waits for the pods to be back.
+
 ### 14. Without the proto file
 
 ```bash
-grpcurl -plaintext localhost:9000 list
+grpcurl -plaintext host.docker.internal:19000 list
 ```
 ```
 Failed to list services: server does not support the reflection API
@@ -482,20 +498,4 @@ Failed to list services: server does not support the reflection API
 
 ## Demo
 
-1. Open <http://localhost:8500/ui>, you'll see the 6 backends under `backend`, all passing.
-2. Open <http://localhost:3000>. There are 6 challenge cards. Click Echo Chamber, then Launch an instance. The modal shows the id, the link (`http://localhost:10000`), the port, the time left and `0/5` renews. It takes ~0.3s, or ~3s the first time if the image wasn't pulled. A toast shows the post worker that answered (3 or 4).
-3. Open the link, it answers `Hello from Echo Chamber`. `docker ps --filter label=aurelius.instance` shows `aurelius-instance-1`.
-4. Open Admin. The instance is there, and Workers that answered alternates `1 2 1 2`: the table is polled every 2s through the get pool.
-5. Run `docker stop backend-get-2`. It disappears from consul and nginx in about a second, and only worker 1 answers in Admin.
-6. Run `docker start backend-get-2`. It registers again and is back in about 2 seconds.
-7. `docker stop backend-get-1 backend-get-2` and reload Challenges: `Could not load the challenges.` Start them again and the cards are back in ~1.5s.
-8. See the rendered config with `docker exec nginx-gateway cat /etc/nginx/nginx.conf`.
-9. In the challenge's modal click Renew this instance. Renews goes to 1/5 and the time left goes back to 60m.
-10. Click Destroy this instance. The container is stopped and removed (~0.3s) and the modal goes back to Launch an instance.
-11. Launch instances from 5 different challenges. The 6th shows `500 Max container count exceeded` in the modal and a red toast.
-12. Make one expire without waiting an hour, e.g. id 2:
-    `docker exec postgres_db psql -U adm1n -d aurelius -c "UPDATE instances SET expires_at = now() WHERE id = 2"`. Within ~12s (10s cleanup tick + 2s poll; 9.7s measured) the open modal goes back to Launch and Admin shows it `inactive`. `docker logs backend-put-1` shows `Instance 2 expired, container removed`.
-13. Run `docker stop api-service`. Every request takes 1s (504). An open Admin keeps showing the last list it got; reloading it shows `No instances.`. `docker start api-service` and the table is back on the next poll.
-14. Run `docker logs events-audit-1` and `docker logs events-audit-2`. Each create and each destroy shows up in one of them.
-15. Query `instance_history` (see [Inspecting it](#inspecting-it)), the same events are there.
-16. `docker stop events-history-1 events-history-2`, destroy two instances, `docker start events-history-1 events-history-2`. The history catches up with the events it missed.
+The demo is rewritten in the next version, when instances move to Kubernetes.
