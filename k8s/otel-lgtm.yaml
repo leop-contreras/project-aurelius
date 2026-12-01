@@ -1,4 +1,17 @@
 apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-provider
+data:
+  aurelius.yaml: |
+    apiVersion: 1
+    providers:
+      - name: aurelius
+        type: file
+        options:
+          path: /otel-lgtm/aurelius-dashboards
+---
+apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: otel-lgtm-data
@@ -37,6 +50,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: dashboard-provider
+              mountPath: /otel-lgtm/grafana/conf/provisioning/dashboards/aurelius.yaml
+              subPath: aurelius.yaml
+            - name: dashboards
+              mountPath: /otel-lgtm/aurelius-dashboards
           readinessProbe:
             exec:
               command: ["cat", "/tmp/ready"]
@@ -47,6 +65,12 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: otel-lgtm-data
+        - name: dashboard-provider
+          configMap:
+            name: grafana-dashboard-provider
+        - name: dashboards
+          configMap:
+            name: grafana-dashboards
 ---
 apiVersion: v1
 kind: Service

@@ -52,9 +52,10 @@ for image in backend api-service events-service nginx-gateway frontend; do
   minikube image build -t aurelius-$image:latest ./$image
 done
 
-echo "Creating the secret and the schema..."
+echo "Creating the secret, the schema and the dashboards..."
 kubectl create secret generic db-secret --from-literal=POSTGRES_USER=adm1n --from-literal=POSTGRES_PASSWORD=adm1n --from-literal=POSTGRES_DB=aurelius --dry-run=client -o yaml | kubectl apply -f -
 kubectl create configmap db-schema --from-file=schema.sql --dry-run=client -o yaml | kubectl apply -f -
+kubectl create configmap grafana-dashboards --from-file=k8s/dashboards/ --dry-run=client -o yaml | kubectl apply -f -
 
 echo "Starting postgres and kafka..."
 kubectl apply -f k8s/db.yaml -f k8s/kafka.yaml
