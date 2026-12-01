@@ -51,6 +51,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-lgtm:4317
+            - name: OTEL_SERVICE_NAME
+              value: backend
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: aurelius.role=$(ROLE),service.instance.id=$(DEBUG_WORKER_ID)
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "10000"
           readinessProbe:
             grpc:
               port: 50052
@@ -131,6 +139,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-lgtm:4317
+            - name: OTEL_SERVICE_NAME
+              value: backend
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: aurelius.role=$(ROLE),service.instance.id=$(DEBUG_WORKER_ID)
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "10000"
           readinessProbe:
             grpc:
               port: 50052
@@ -211,6 +227,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-lgtm:4317
+            - name: OTEL_SERVICE_NAME
+              value: backend
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: aurelius.role=$(ROLE),service.instance.id=$(DEBUG_WORKER_ID)
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "10000"
           readinessProbe:
             grpc:
               port: 50052

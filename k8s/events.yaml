@@ -40,6 +40,18 @@ spec:
                   key: POSTGRES_DB
             - name: ROLE
               value: audit
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-lgtm:4317
+            - name: OTEL_SERVICE_NAME
+              value: events-service
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: aurelius.role=$(ROLE),service.instance.id=$(POD_NAME)
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "10000"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -83,3 +95,15 @@ spec:
                   key: POSTGRES_DB
             - name: ROLE
               value: history
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-lgtm:4317
+            - name: OTEL_SERVICE_NAME
+              value: events-service
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: aurelius.role=$(ROLE),service.instance.id=$(POD_NAME)
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "10000"

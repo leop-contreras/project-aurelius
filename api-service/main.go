@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -9,8 +10,11 @@ import (
 	"os"
 
 	"main/controllers"
+	"main/otelx"
 	"main/proto_gen"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -41,12 +45,15 @@ func loadClientTLSCredentials() (credentials.TransportCredentials, error) {
 }
 
 func main() {
+	shutdown := otelx.Setup(context.Background())
+	defer shutdown(context.Background())
+
 	creds, err := loadClientTLSCredentials()
 	if err != nil {
 		log.Fatalf("Failed to load client TLS credentials: %v", err)
 	}
 
-	conn, err := grpc.NewClient(os.Getenv("GATEWAY_GRPC_ADDR"), grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(os.Getenv("GATEWAY_GRPC_ADDR"), grpc.WithTransportCredentials(creds), grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
 	if err != nil {
 		log.Fatalf("Failed to create grpc client: %v", err)
 	}
@@ -62,5 +69,5 @@ func main() {
 	http.HandleFunc("GET /challenges", instanceController.ListChallengesHandler)
 
 	log.Println("Server is running on port 8080...")
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	log.Fatal(http.ListenAndServe(":8080", otelhttp.NewHandler(http.DefaultServeMux, "api-service")))
 }

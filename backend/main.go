@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
@@ -17,9 +18,11 @@ import (
 	"main/kafkax"
 	"main/kubex"
 	"main/models"
+	"main/otelx"
 	"main/proto_gen"
 
 	_ "github.com/lib/pq"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
@@ -77,6 +80,8 @@ func loadClientTLSCredentials() (credentials.TransportCredentials, error) {
 }
 
 func main() {
+	shutdown := otelx.Setup(context.Background())
+
 	dbHost := os.Getenv("DB_HOST")
 	dbUser := os.Getenv("DB_USER")
 	dbPass := os.Getenv("DB_PASSWORD")
@@ -110,7 +115,7 @@ func main() {
 		log.Fatalf("TLS setup failed: %v", err)
 	}
 
-	grpcServer := grpc.NewServer(grpc.Creds(creds))
+	grpcServer := grpc.NewServer(grpc.Creds(creds), grpc.StatsHandler(otelgrpc.NewServerHandler()))
 	healthServer := health.NewServer()
 	healthpb.RegisterHealthServer(grpcServer, healthServer)
 	plainServer := grpc.NewServer()
@@ -139,7 +144,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to load client TLS credentials: %v", err)
 		}
-		conn, err := grpc.NewClient(os.Getenv("GATEWAY_GRPC_ADDR"), grpc.WithTransportCredentials(clientCreds))
+		conn, err := grpc.NewClient(os.Getenv("GATEWAY_GRPC_ADDR"), grpc.WithTransportCredentials(clientCreds), grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
 		if err != nil {
 			log.Fatalf("Failed to create grpc client: %v", err)
 		}
@@ -181,6 +186,7 @@ func main() {
 		<-sigCh
 		log.Printf("Shutting down worker %v", debugWorkerID)
 		plainServer.Stop()
+		shutdown(context.Background())
 		grpcServer.GracefulStop()
 	}()
 

@@ -21,6 +21,18 @@ spec:
           env:
             - name: GATEWAY_GRPC_ADDR
               value: nginx-gateway:9000
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://otel-lgtm:4317
+            - name: OTEL_SERVICE_NAME
+              value: api-service
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: service.instance.id=$(POD_NAME)
+            - name: OTEL_METRIC_EXPORT_INTERVAL
+              value: "10000"
           volumeMounts:
             - name: grpc-client-certs
               mountPath: /etc/ssl/certs/grpc-client

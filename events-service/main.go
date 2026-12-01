@@ -14,6 +14,7 @@ import (
 	"main/events"
 	"main/kafkax"
 	"main/models"
+	"main/otelx"
 
 	_ "github.com/lib/pq"
 	"github.com/segmentio/kafka-go"
@@ -40,6 +41,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	shutdown := otelx.Setup(ctx)
+	defer shutdown(context.Background())
 
 	for _, topic := range topics {
 		if err := kafkax.EnsureTopic(broker, topic, 3); err != nil && !errors.Is(err, kafka.TopicAlreadyExists) {
