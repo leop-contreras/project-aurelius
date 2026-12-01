@@ -9,7 +9,6 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
-	"time"
 
 	"main/controllers"
 	"main/dockerx"
@@ -18,48 +17,12 @@ import (
 	"main/models"
 	"main/proto_gen"
 
-	consul "github.com/hashicorp/consul/api"
 	_ "github.com/lib/pq"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
-
-func registerWithConsul(client *consul.Client, instanceID string, role string) error {
-	registration := &consul.AgentServiceRegistration{
-		ID:      instanceID,
-		Name:    "backend",
-		Tags:    []string{role},
-		Address: instanceID,
-		Port:    50051,
-		Check: &consul.AgentServiceCheck{
-			GRPC:                           fmt.Sprintf("%s:50051", instanceID),
-			Interval:                       "5s",
-			Timeout:                        "2s",
-			DeregisterCriticalServiceAfter: "1m",
-		},
-	}
-
-	var err error
-	for attempt := 1; attempt <= 10; attempt++ {
-		err = client.Agent().ServiceRegister(registration)
-		if err == nil {
-			log.Printf("Registered %s in consul", instanceID)
-			return nil
-		}
-		time.Sleep(time.Duration(attempt) * time.Second)
-	}
-	return fmt.Errorf("giving up registering with consul: %w", err)
-}
-
-func deregisterFromConsul(client *consul.Client, instanceID string) {
-	if err := client.Agent().ServiceDeregister(instanceID); err != nil {
-		log.Printf("Failed to deregister %s from consul: %v", instanceID, err)
-		return
-	}
-	log.Printf("Deregistered %s from consul", instanceID)
-}
 
 func main() {
 	dbHost := os.Getenv("DB_HOST")
@@ -69,11 +32,6 @@ func main() {
 	dbPort := os.Getenv("DB_PORT")
 
 	debugWorkerID := os.Getenv("DEBUG_WORKER_ID")
-
-	instanceID := os.Getenv("INSTANCE_ID")
-	if instanceID == "" {
-		log.Fatal("No instance ID configured")
-	}
 
 	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
 		dbHost, dbPort, dbUser, dbPass, dbName)
@@ -136,15 +94,6 @@ func main() {
 		log.Fatalf("Unknown role: %s", role)
 	}
 
-	consulClient, err := consul.NewClient(consul.DefaultConfig())
-	if err != nil {
-		log.Fatalf("Failed to create consul client: %v", err)
-	}
-
-	if err := registerWithConsul(consulClient, instanceID, role); err != nil {
-		log.Printf("WARNING: %v", err)
-	}
-
 	lis, err := net.Listen("tcp", ":50051")
 	if err != nil {
 		log.Fatalf("Failed to listen: %v", err)
@@ -155,7 +104,6 @@ func main() {
 	go func() {
 		<-sigCh
 		log.Printf("Shutting down worker %v", debugWorkerID)
-		deregisterFromConsul(consulClient, instanceID)
 		grpcServer.GracefulStop()
 	}()
 

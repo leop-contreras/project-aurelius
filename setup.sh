@@ -10,20 +10,44 @@ if ! docker info > /dev/null 2>&1; then
   exit 1
 fi
 
-echo "Removing old instances..."
-instances=$(docker ps -aq --filter label=aurelius.instance)
-if [ -n "$instances" ]; then
-  docker rm -f $instances
+if ! command -v minikube > /dev/null 2>&1; then
+  echo "minikube not found"
+  exit 1
 fi
 
-echo "Pulling instance image..."
-docker pull hashicorp/http-echo:latest
+if ! command -v kubectl > /dev/null 2>&1; then
+  echo "kubectl not found"
+  exit 1
+fi
 
-echo "Building and starting containers..."
-docker compose up -d --build
+if ! minikube status > /dev/null 2>&1; then
+  echo "Creating the cluster..."
+  minikube start --driver=docker --memory=6g --cpus=4 \
+    --extra-config=apiserver.service-node-port-range=3000-32767 \
+    --ports=127.0.0.1:3000:3000,127.0.0.1:8000:8000,127.0.0.1:8080:8080,127.0.0.1:10000-10100:10000-10100
+fi
 
-echo "Waiting for services..."
-sleep 20
+echo "Building images..."
+for image in backend api-service events-service nginx-gateway frontend; do
+  minikube image build -t aurelius-$image:latest ./$image
+done
+
+echo "Creating the secret and the schema..."
+kubectl create secret generic db-secret --from-literal=POSTGRES_USER=adm1n --from-literal=POSTGRES_PASSWORD=adm1n --from-literal=POSTGRES_DB=aurelius --dry-run=client -o yaml | kubectl apply -f -
+kubectl create configmap db-schema --from-file=schema.sql --dry-run=client -o yaml | kubectl apply -f -
+
+echo "Starting postgres and kafka..."
+kubectl apply -f k8s/db.yaml -f k8s/kafka.yaml
+kubectl rollout status deploy/db deploy/kafka --timeout=300s
+
+echo "Starting the services..."
+kubectl apply -f k8s/
+for deploy in backend-get backend-post backend-put events-audit events-history api-service nginx-gateway frontend; do
+  kubectl rollout restart deploy/$deploy
+done
+for deploy in backend-get backend-post backend-put events-audit events-history api-service nginx-gateway frontend; do
+  kubectl rollout status deploy/$deploy --timeout=300s
+done
 
 echo ""
 echo "Checking middleware..."
@@ -36,4 +60,4 @@ curl -s "http://localhost:8000/instances"
 echo ""
 
 echo ""
-echo "Done. Open http://localhost:3000"
+echo "Done. Open http://localhost:8080"
