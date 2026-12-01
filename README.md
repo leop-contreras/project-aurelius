@@ -12,37 +12,37 @@ Run the following command at the root of the project:
 bash setup.sh
 ```
 
-Then open <http://localhost:8080>.
+Then open <http://localhost:8080>. Grafana (traces, metrics and logs) is at <http://localhost:3000>, user `admin`, password `admin`: see [Observability](#observability).
 
 | Step | What `setup.sh` does |
 |---|---|
 | 1 | Checks that `docker`, `minikube` and `kubectl` exist and docker is running. |
 | 2 | If `minikube status` fails, creates the cluster (6 GB, 4 CPUs) and publishes ports 3000, 8000, 8080 and 10000-10100 to `localhost`. |
-| 3 | Removes old instances (`kubectl delete pod,svc -l aurelius.instance`) and loads `hashicorp/http-echo` into minikube (`docker pull` + `minikube image load`). |
+| 3 | Removes old instances (`kubectl delete pod,svc -l aurelius.instance`) and loads `hashicorp/http-echo`, `grafana/otel-lgtm:0.41.2` and `grafana/alloy:v1.22.0` into minikube (`docker pull` + `minikube image load`). |
 | 4 | Runs `certs.sh` if `certs/ca.crt` does not exist, and creates the Secrets `grpc-server-secret` and `grpc-client-secret` from `certs/` (see [mTLS](#mtls)). |
 | 5 | Builds the 5 images inside minikube (`minikube image build`). |
-| 6 | Creates the Secret `db-secret` and the ConfigMap `db-schema` (from `schema.sql`). |
+| 6 | Creates the Secret `db-secret` and the ConfigMaps `db-schema` (from `schema.sql`) and `grafana-dashboards` (from `k8s/dashboards/`). |
 | 7 | Applies `k8s/db.yaml` and `k8s/kafka.yaml` and waits for them. |
-| 8 | Applies `k8s/`, restarts the 8 Deployments built from this repo (the images are `:latest` with `imagePullPolicy: Never`, so a rebuild needs a restart) and waits for each. |
+| 8 | Applies `k8s/`, restarts the 8 Deployments built from this repo (the images are `:latest` with `imagePullPolicy: Never`, so a rebuild needs a restart) and waits for each, and for `otel-lgtm`. |
 | 9 | Smoke test: `/status` and `/instances` through the gateway. |
 
-- From scratch (no cluster, no images) it took 2m44s. With the cluster and the images already there it took 22.7s, and 19.5s once the instance image step was added. With the certificate step it took 19.8s, creating `certs/` from nothing.
+- From scratch (no cluster, no images) it took 2m44s. With the cluster and the images already there it took 22.7s, and 19.5s once the instance image step was added. With the certificate step it took 19.8s, creating `certs/` from nothing. Those four figures are from before the observability images: with them, two runs on a live cluster took 1m19s (right after the commands of [How to kill it](#how-to-kill-it)) and 1m14s. `minikube image load` alone takes 33s for `grafana/otel-lgtm` (3.83 GB) and 8s for `grafana/alloy`, even when they are already in the node. The from-scratch time was not measured again.
 - `certs/` holds the CA and the private keys. It is in `.gitignore` and is never committed. Each machine generates its own.
 - The published ports are fixed when the cluster is created. To change them: `minikube delete`, edit the `minikube start` command in `setup.sh`, run it again.
 - Port 9000 is blocked on this Windows host, so gRPC is not published. See [grpcurl tests](#grpcurl-tests).
-- `schema.sql` only runs on an empty database volume. After changing it, delete the volume (see [How to kill it](#how-to-kill-it)).
-- Right after the script, the smoke test's `/instances` call can answer `504` once (seen on the from-scratch run and on the 19.5s run): nginx still holds the addresses of pods that were replaced in the same restart. Repeating the call answers `[]`. The same happens to the first create after a backend rollout: it can answer `502` once.
+- `schema.sql` only runs on an empty database volume. After changing it, wipe the database (see [How to kill it](#how-to-kill-it)): deleting the PVC alone is not enough.
+- Right after the script, the smoke test's `/instances` call can answer `504` once (seen on the from-scratch run and on the 19.5s run) or `502` (seen on the 1m14s run, not on the 1m19s one): nginx still holds the addresses of pods that were replaced in the same restart. Repeating the call answers `[]`. The same happens to the first create after a backend rollout: it can answer `502` once.
 - The instance image is loaded with `minikube image load` because the minikube node could not reach Docker Hub on 2026-12-01 (`minikube image pull` left nothing in the node). It reached it again later that day (`curl` to `auth.docker.io` from `minikube ssh`: `200` in 0.17s).
 - After `minikube stop` and `minikube start` the pods come back by themselves: `start` returned after 43s and all 18 pods were Ready 74s later. Backends, events and nginx restart about 3 times meanwhile, because they start before the database and Kafka.
 
 ## How to kill it
-Take the app down and keep the cluster (this also deletes the database volume, so the data is gone). Instances are not in `k8s/`, so delete them first:
+Take the app down and keep the cluster. Instances are not in `k8s/`, so delete them first:
 
 ```bash
 kubectl delete pod,svc -l aurelius.instance
 kubectl delete -f k8s/
 kubectl delete secret db-secret grpc-server-secret grpc-client-secret
-kubectl delete configmap db-schema
+kubectl delete configmap db-schema grafana-dashboards
 ```
 
 Pause the whole cluster, or delete it with everything in it:
@@ -55,6 +55,16 @@ minikube delete
 Checked with 2 live instances: the first command deleted both pods and both Services. It does not touch the database, so the rows stay `active` (and count towards the maximum of 5) until they expire or you destroy them in the UI.
 
 `certs/` stays on disk, and `setup.sh` reuses it (delete the folder to get new certificates).
+
+**The database survives these commands.** `kubectl delete -f k8s/` deletes the PVCs, but minikube's hostpath provisioner names the folder after the claim (`/tmp/hostpath-provisioner/default/db-data`), so the new `db-data` claim gets the same folder and the old volume stays `Released`. Measured: after the four commands above and `bash setup.sh`, `/instances` returned the 14 rows from before. The Grafana volume `otel-lgtm-data` did not behave like that: an old trace was gone after the same steps. To wipe the database (with `db-secret` and `db-schema` still in the cluster):
+
+```bash
+kubectl delete -f k8s/db.yaml
+MSYS_NO_PATHCONV=1 minikube ssh -- sudo rm -rf /tmp/hostpath-provisioner/default/db-data
+kubectl apply -f k8s/db.yaml
+```
+
+After it the database had 0 instances, 6 challenges and 0 history rows.
 
 `minikube start` brings a stopped cluster back with its ports. `bash setup.sh` after a `minikube delete` creates it again.
 
@@ -88,12 +98,16 @@ Checked with 2 live instances: the first command deleted both pods and both Serv
         ^
         +-- browser --> localhost:<port>   (published by minikube --ports)
 
+  api-service, backends, events --OTLP gRPC :4317, plain text--> otel-lgtm   (Collector -> Tempo, Prometheus, Loki)
+  alloy (DaemonSet) --reads the pod logs through the Kubernetes API--> otel-lgtm:3100 (Loki)
+  browser --> localhost:3000 --> grafana   NodePort 3000, same pod as otel-lgtm, data in PVC otel-lgtm-data
+
  mTLS (TLS 1.3, client certificate required): (1) api-service -> nginx :9000, (2) nginx -> backends :50051,
  (3) backend-put -> nginx :9000. Everything else (HTTP on :8000, Postgres, Kafka) is plain text.
  pods Ready = readiness probe gRPC 5s/2s on port 50052 of the 3 backends (plain-text health server). No Consul, no Docker socket.
 ```
 
-10 Deployments, 18 pods, 8 images (5 built from this repo, plus `postgres:16-alpine`, `apache/kafka:3.8.0` and `hashicorp/http-echo` for the instances). Each live instance adds 1 Pod and 1 Service (up to 5), created at runtime and not part of `k8s/`.
+11 Deployments and 1 DaemonSet, 20 pods, 10 images (5 built from this repo, plus `postgres:16-alpine`, `apache/kafka:3.8.0`, `hashicorp/http-echo` for the instances, `grafana/otel-lgtm:0.41.2` and `grafana/alloy:v1.22.0`). Each live instance adds 1 Pod and 1 Service (up to 5), created at runtime and not part of `k8s/`.
 
 ## Modules
 
@@ -106,8 +120,11 @@ Checked with 2 live instances: the first command deleted both pods and both Serv
 | Message broker | Deployment `kafka` (1 pod), ClusterIP 9092 | Apache Kafka 3.8, single node, KRaft (no Zookeeper). No volume. Only reachable inside the cluster, as `kafka:9092`. |
 | Events service | Deployments `events-audit` and `events-history` (2 pods each) | Kafka consumers. One image, role set by `ROLE`: `audit` logs every event, `history` writes it to `instance_history`. MVC. |
 | Database | Deployment `db` (1 pod), PVC `db-data` (1Gi), ClusterIP 5432 | Tables created from `schema.sql` (ConfigMap `db-schema`) on first start. Credentials in the Secret `db-secret`. Seeds 6 challenges, no instances. |
+| Observability | Deployment `otel-lgtm` (1 pod), PVC `otel-lgtm-data` (2Gi), ClusterIP `otel-lgtm` (4317, 4318, 3100), NodePort `grafana` (3000) | `grafana/otel-lgtm`: OpenTelemetry Collector, Prometheus, Tempo, Loki and Grafana in one pod (it also runs Pyroscope, which is not used). The dashboard is provisioned from the ConfigMaps `grafana-dashboard-provider` and `grafana-dashboards`. See [Observability](#observability). |
+| Log collector | DaemonSet `alloy` (1 pod), ServiceAccount, Role and RoleBinding `alloy`, ConfigMap `alloy-config` | Grafana Alloy reads the stdout of the pods in `default` through the Kubernetes API and sends it to Loki. |
+| Telemetry package | `backend/otelx`, `api-service/otelx`, `events-service/otelx` | The same file in each module (each one is its own `module main`). Sets up the OpenTelemetry SDK from the `OTEL_*` variables. |
 | Certificates | `certs.sh`, Secrets `grpc-server-secret` and `grpc-client-secret` | Generates `certs/` (CA, server and client certificates). `setup.sh` runs it and creates the Secrets. See [mTLS](#mtls). |
-| Manifests | `k8s/` | One YAML per component: `db`, `kafka`, `backend`, `events`, `api-service`, `nginx-gateway`, `frontend`, plus `rbac` (ServiceAccount, Role and RoleBinding `instance-manager`). |
+| Manifests | `k8s/` | One YAML per component: `db`, `kafka`, `backend`, `events`, `api-service`, `nginx-gateway`, `frontend`, `otel-lgtm` and `alloy`, plus `rbac` (ServiceAccount, Role and RoleBinding `instance-manager`). `k8s/dashboards/aurelius.json` is the Grafana dashboard, loaded by `setup.sh` into a ConfigMap. |
 | Instances | One Pod + one Service `aurelius-instance-<id>` each, created at runtime | See [Instances](#instances). |
 
 ## gRPC
@@ -320,7 +337,7 @@ Same key, same partition, so all events of one instance are consumed in order. R
 - Queue: inside a group, the 3 partitions of each topic are split between its 2 instances (2 + 1). If one pod stops, the other takes all of them.
 - At-least-once: offsets are committed only after the event is handled, with 3 retries. `instance_history.event_id` is `UNIQUE`, so a redelivered event is ignored (`[history] duplicate event ... ignored`). Audit logs it again.
 - Topics are created by the events service on start (`EnsureTopic`), with 3 partitions.
-- If Kafka is down when a backend publishes, the write still answers OK, the error is logged (`Failed to publish ...`) and the event is lost.
+- If Kafka is down when a backend publishes, the write still answers OK, the error is logged (`Failed to publish ...`), `aurelius_kafka_publish_failed_total` counts it and the event is lost.
 - If Kafka goes down, the consumers stay up and reconnect, waiting 1s, 2s, 4s... up to 30s between attempts (`Consumer stopped: ..., reconnecting in ...`). Events published after Kafka is back are consumed normally, but see the next point.
 - Kafka has no volume. When its pod is recreated all topics are lost (measured: `kubectl scale deploy/kafka --replicas=0` for 40s, then back to `1`). The consumers recreate them with Kafka's default of **1 partition**, and the `audit-service` group came back `Stable` with 2 members and 0 partitions assigned, so it consumed nothing while its pods showed `Running` and 0 restarts. This is a known limit, not fixed. To get the 3 partitions and the 2 + 1 split back:
 
@@ -337,7 +354,7 @@ kubectl scale deploy/events-audit deploy/events-history --replicas=2
 {"event_id": "uuid", "type": "instances.created", "instance_id": 3, "name": "x", "status": "active", "worker_id": "backend-post-5bb7f4d7c4-ctc2j", "occurred_at": "2026-10-24T00:58:02Z"}
 ```
 
-`worker_id` is the name of the pod that published the event, which is why the column is `VARCHAR(64)`. `instance_history` is created by `schema.sql`, which only runs on an empty volume: after changing it, delete the PVC (see [How to kill it](#how-to-kill-it)).
+`worker_id` is the name of the pod that published the event, which is why the column is `VARCHAR(64)`. `instance_history` is created by `schema.sql`, which only runs on an empty volume: after changing it, wipe the database (see [How to kill it](#how-to-kill-it)).
 
 ### Inspecting it
 
@@ -371,6 +388,126 @@ It shows up in one `events-audit` pod and in `instance_history`. Delete the row 
 ```bash
 kubectl exec deploy/db -- psql -U adm1n -d aurelius -c "DELETE FROM instance_history WHERE event_id = 'manual-1'"
 ```
+
+## Observability
+
+Grafana at <http://localhost:3000> (user `admin`, password `admin`) shows traces, metrics and logs. All three go to one pod, `grafana/otel-lgtm:0.41.2`: OpenTelemetry Collector (OTLP on 4317 gRPC and 4318 HTTP), Prometheus, Tempo, Loki and Grafana. Grafana describes the image as meant for development, demos and tests. Its data is on the PVC `otel-lgtm-data`, mounted at `/data`.
+
+| Signal | What you get | How it gets there | Where to look |
+|---|---|---|---|
+| Traces | One trace per request: HTTP in api-service, gRPC client, gRPC server in the backend (the put to get check included), `publish` to Kafka and a `consume` in audit and in history. 100% of requests are sampled. | The OpenTelemetry SDK (`otelx`) in api-service, the backends and events-service, over OTLP gRPC to `otel-lgtm:4317`. | Explore, Tempo |
+| Metrics | RPC and HTTP duration (from `otelgrpc` and `otelhttp`) and 5 own metrics (below). | The same SDK pushes every 10s to the Collector, which writes to Prometheus. There is no `/metrics` and no scrape. | Explore, Prometheus, and the dashboard "Aurelius" |
+| Logs | The stdout of every pod in `default`, including the instance Pods. | The Alloy DaemonSet reads the logs through the Kubernetes API and sends them to Loki on `otel-lgtm:3100`. Not through OTLP, and no code changed: the log lines carry no `trace_id`. | Explore, Loki, and the logs panel of the dashboard |
+
+Configuration is by environment variables in `k8s/backend.yaml`, `k8s/api-service.yaml` and `k8s/events.yaml`:
+
+| Variable | Value |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://otel-lgtm:4317` (plain text: mTLS covers only the gRPC hops between services) |
+| `OTEL_SERVICE_NAME` | `backend`, `api-service` or `events-service`: one per image, not per role |
+| `OTEL_RESOURCE_ATTRIBUTES` | `aurelius.role=<role>,service.instance.id=<pod name>` (api-service has no role) |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `10000` (ms) |
+
+In Prometheus `service.name` is the label `job` and `service.instance.id` is `instance`. The role is only in `target_info` (`aurelius_role`). In Tempo it is `resource.aurelius.role`. Because the name is per image, the put to get check shows in a service map as `backend` calling `backend`.
+
+Own metrics (names as Prometheus shows them):
+
+| Metric | Type | Counted |
+|---|---|---|
+| `aurelius_instances_active` | gauge | Reported by the 3 put pods from `CountActive()`, so use `max`. |
+| `aurelius_instances_created_total` | counter | After a successful `CreateInstance`. |
+| `aurelius_instances_expired_total` | counter | When `AutoClean` removes an expired instance. |
+| `aurelius_events_consumed_total{role,topic}` | counter | After the events service handled a message without error. |
+| `aurelius_kafka_publish_failed_total{topic}` | counter | When publishing to Kafka fails: in the writer's completion callback, and when `WriteMessages` itself returns an error (Kafka at 0 replicas fails there, before the message is queued, and the callback never runs). |
+
+The automatic ones are `rpc_server_call_duration_seconds_*`, `rpc_client_call_duration_seconds_*` and `http_server_request_duration_seconds_*`, in seconds, with the labels `rpc_method` (`aurelius.InstanceService/GetInstance`), `rpc_response_status_code` (`OK`, `NOT_FOUND`, `UNAVAILABLE`...), `http_route` and `http_response_status_code`.
+
+### How a trace crosses the hops
+
+| Hop | How |
+|---|---|
+| browser to api-service | nginx is not instrumented: it forwards the request and the `traceparent` header, and does not show up as a span. `otelhttp` starts the trace in api-service (`POST /instance/create`). |
+| api-service to backend | `otelgrpc` client and server handlers, through nginx on port 9000. nginx passes the header on, also with mTLS on both sides. |
+| put to get | The client handler in `backend-put` makes `GetInstance` a child of `UpdateStatus`. |
+| backend to Kafka | `publish <topic>` span, and the context goes in the `traceparent` header of the Kafka message. The span measures queueing, because the writer is async. |
+| Kafka to audit and history | `consume <topic>` spans, children of the publish span, with partition, offset and group. A message with no header (for example from `kafka-console-producer.sh`) is processed and starts a new trace with no parent (measured). |
+
+Not traced: Postgres queries, calls to the Kubernetes API and the health port 50052 (the kubelet calls it every 5s on 9 pods). The frontend polls `/instances` and `/status` every 2s, so each open tab makes about one trace per second: search by span name or route, not by "latest".
+
+A creation, as Tempo shows it (6 spans), and an update to inactive (8 spans):
+
+```
+api-service  POST /instance/create                          [SERVER]
+  api-service  aurelius.InstanceService/CreateInstance      [CLIENT]
+    backend/post  aurelius.InstanceService/CreateInstance   [SERVER]
+      backend/post  publish instances.created               [PRODUCER]
+        events-service/audit    consume instances.created   [CONSUMER]
+        events-service/history  consume instances.created   [CONSUMER]
+
+api-service  PUT /instance/update-status                    [SERVER]
+  api-service  aurelius.InstanceService/UpdateStatus        [CLIENT]
+    backend/put  aurelius.InstanceService/UpdateStatus      [SERVER]
+      backend/put  aurelius.InstanceService/GetInstance     [CLIENT]
+        backend/get  aurelius.InstanceService/GetInstance   [SERVER]
+      backend/put  publish instances.status-updated         [PRODUCER]
+        events-service/audit    consume instances.status-updated   [CONSUMER]
+        events-service/history  consume instances.status-updated   [CONSUMER]
+```
+
+### The dashboard
+
+"Aurelius" is provisioned on start from `k8s/dashboards/aurelius.json` (open it at <http://localhost:3000/d/aurelius/aurelius>). A ConfigMap holds the file and another one a provider that points at its folder, so it comes back after `kubectl rollout restart deploy/otel-lgtm` without importing anything. It refreshes every 10s and has a variable `app` for the logs panel.
+
+| Panel | Shows |
+|---|---|
+| RPC rate by service and method (server) | Calls per second, per backend method. |
+| RPC p95 latency by service | Server side (`backend`) and client side (`api-service`, and `backend` for the put to get call). |
+| RPC errors | gRPC codes other than `OK`, server and client side. The client side is what shows a pool with no pods (`UNAVAILABLE`): no server answers, so the server side stays at 0. |
+| HTTP rate / HTTP p95 latency (api-service) | Per route and status code. A `502` shows here too. |
+| Active instances | `max(aurelius_instances_active)`. |
+| Instances created and expired | Sum of the pods' counters. They go back to 0 when a pod restarts. |
+| Events consumed by role, and failed publishes | Same kind of counters. |
+| Pod logs | Loki, filtered by `app`. |
+
+### Queries to paste into Explore
+
+Run them while something is calling the API, because the rates are 0 when nothing is.
+
+| Datasource | Query | Shows |
+|---|---|---|
+| Prometheus | `sum by (job, rpc_method)(rate(rpc_server_call_duration_seconds_count[1m]))` | RPC rate per method |
+| Prometheus | `histogram_quantile(0.95, sum by (le, job)(rate(rpc_server_call_duration_seconds_bucket[1m])))` | p95 latency of the backends |
+| Prometheus | `sum by (job, rpc_response_status_code)(rate(rpc_client_call_duration_seconds_count{rpc_response_status_code!="OK"}[1m]))` | RPC errors seen by the callers |
+| Prometheus | `max(aurelius_instances_active)` | Active instances |
+| Prometheus | `sum by (role, topic)(aurelius_events_consumed_total)` | Events consumed per role |
+| Prometheus | `sum by (topic)(aurelius_kafka_publish_failed_total)` | Failed publishes (no series until the first failure) |
+| Loki | `{app="backend-post"} \|= "running as"` | Instance creations, from the post pods |
+| Loki | `{app="events-audit"} \|= "[audit]"` | The audit lines |
+| Loki | `{pod=~"aurelius-instance-.*"}` | Logs of the instance Pods, also of those already deleted |
+| Tempo (TraceQL) | `{ name = "POST /instance/create" }` | Creations |
+| Tempo (TraceQL) | `{ name = "PUT /instance/update-status" && span.http.response.status_code = 200 }` | Updates that worked |
+| Tempo (TraceQL) | `{ name =~ "consume .*" && resource.aurelius.role = "history" }` | Traces where history consumed an event |
+| Tempo (TraceQL) | `{ span.http.response.status_code = 404 }` | Requests that ended in 404 |
+
+All 13 were run through Grafana's API and returned data, after creating, updating and expiring instances and calling `/instance?id=9999`. In the Loki table the pipe in `\|=` is the filter operator, written `|=` in Explore.
+
+### Finding one instance
+
+The spans carry no instance id, so find the trace by route and time, or by pod: the answer to the create has the pod in `X-Worker-Id`. With instance `<id>` and its pod `<post pod>`:
+
+1. Tempo: `{ name = "POST /instance/create" }`, newest first, and match the start time. Or `{ resource.service.instance.id = "<post pod>" && name =~ ".*CreateInstance" }`. The same for the destroy, with `PUT /instance/update-status`.
+2. Loki: `{app=~"backend-post|backend-put"} |= "Instance <id>"` shows `running as aurelius-instance-<id>`, `exists, checked by read worker ...` and `inactive, container removed`. `{pod="aurelius-instance-<id>"}` shows the Pod's own logs (`server is listening`, each request, `received interrupt, shutting down`). `{app=~"events-audit|events-history"} |~ "instance=<id>|instance <id>"` shows the events.
+3. Pod logs are in UTC, Grafana shows your local time.
+
+### Limits
+
+- Tempo's search can lag: in one run a trace was missing from a search about a minute after it was made, and showed in every search a few minutes later. Opening it by `trace_id` worked at once.
+- If otel-lgtm is down the app keeps answering and the exporters log `traces export: ...` and `failed to upload metrics: ...` errors. Telemetry from that window is partly lost (see the Demo).
+- Log lines have no `trace_id`, so there is no link from a trace to its logs. Use the pod name and the time.
+- The counters restart from 0 with their pod, so a rollout resets the "created", "expired" and "consumed" panels.
+- `aurelius_instances_active` comes from 3 pods, and `max` takes the highest. After a rollout the replaced pods' series may still be counted for a while (Prometheus marks a series stale after 5 minutes; not measured here).
+- Memory: the node went from 2.526 GiB to 4.854 GiB (`docker stats`, limit 6 GiB) with otel-lgtm and Alloy running. 1.96 GiB of that was process memory and 3.12 GiB page cache. Per process: grafana 368 MB, otelcol 256 MB, tempo 226 MB, alloy 213 MB, loki 153 MB, prometheus 118 MB.
+- The login is the image's default `admin` / `admin`, and the image also enables anonymous access with the Admin role: `curl localhost:3000/api/admin/settings` without credentials answers `200`. Port 3000 is published only on `127.0.0.1` by `minikube start --ports`.
 
 ## Service discovery
 
@@ -414,6 +551,8 @@ The two rows about deleted pods were measured with `grpc_connect_timeout 1s`. Th
 | PUT | `/instance/renew` `{"id"}` | update service |
 | GET | `/health` | nginx liveness, answered by nginx |
 | GET | `/status` | nginx connection stats |
+
+Grafana is not behind nginx: <http://localhost:3000> goes straight to its own NodePort (user `admin`, password `admin`).
 
 gRPC is not published (port 9000 is blocked on this host) and it needs a client certificate. Open it with `kubectl port-forward svc/nginx-gateway 19000:9000`, call it with the certificates in `certs/` (see [mTLS](#mtls) and [grpcurl tests](#grpcurl-tests)), and see [gRPC](#grpc) for the contract.
 
@@ -722,4 +861,32 @@ Timings were measured on this cluster, one run each unless said otherwise. The c
     kubectl scale deploy/events-history --replicas=2
     ```
     With history at 0 and 3 instances created, `instance_history` stayed at 13 rows. Once it was back at 2 pods it reached 16 rows in 0.65s.
-18. Clean up: `kubectl delete pod,svc -l aurelius.instance` removes the Pods and Services and leaves their rows `active` until they expire, so destroy them in the UI first (see [How to kill it](#how-to-kill-it)).
+18. Open <http://localhost:3000>, log in with `admin` / `admin` and open **Dashboards, Aurelius**. With traffic running every panel has data (see [The dashboard](#the-dashboard)). Create and destroy an instance first, so the instance panels move.
+19. The trace of a creation. In **Explore**, pick Tempo and run `{ name = "POST /instance/create" }`. Open the newest result: 6 spans from `api-service` through `backend/post` to one `consume instances.created` in `events-service/audit` and one in `events-service/history`. A creation took 1.09s (the Pod becoming Ready is most of it) and the destroy 68ms. Do the same with `PUT /instance/update-status`: 8 spans, with `GetInstance` from put to get inside `UpdateStatus`.
+20. The logs of that instance. In Explore, pick Loki and run `{pod="aurelius-instance-<id>"}` (the Pod answers `Hello from <challenge>` in its own log, and its last line is `received interrupt, shutting down` after the destroy, even though the Pod is gone), then `{app=~"backend-post|backend-put"} |= "Instance <id>"`.
+21. Delete a get pod (step 10) with the dashboard open. Measured with a probe of `/instances` every 0.2s: run 1 gave 200 `200`, 3 of them of about 1.2s. Run 2 gave 249 `200` and 1 `502` of 1.2s, and the new pod answered for the first time about 5s after the delete. In Grafana:
+    - Prometheus, `sum by (instance)(rate(rpc_server_call_duration_seconds_count{job="backend",rpc_method="aurelius.InstanceService/ListInstances"}[15s]))`: the old pod's series stops and the new pod's starts.
+    - Loki, `{app="backend-get"} |~ "Starting worker|Shutting down"`: the old pod logged `Shutting down worker ...` and the new one `Starting worker ...` one second later.
+    - Tempo, `{ resource.service.name = "api-service" && name = "GET /instances" && duration > 1s }`: the slow requests, 1002 ms each. The `502` is `{ span.http.response.status_code = 502 }`: 2 spans (the HTTP request and the gRPC client call) and no span from a backend.
+22. Scale get to 0 and back (step 11) with the dashboard open. In 300 probes every 0.2s, 276 answered `200` and 24 `502` (median 0.22s, the first one hung for 3.2s). The first `200` came about 4s after scaling back. The panel **RPC errors** shows `client api-service UNAVAILABLE` (1.72 requests per second at the peak) and **HTTP rate** shows `/instances 502`. The server side of the panel stays at 0, because no backend answered.
+23. Take the telemetry down:
+    ```bash
+    kubectl scale deploy/otel-lgtm --replicas=0
+    curl -s -o /dev/null -w "%{http_code} in %{time_total}s\n" localhost:8000/instances
+    curl -s -o /dev/null -w "%{http_code} in %{time_total}s\n" -X POST localhost:8000/instance/create -H 'Content-Type: application/json' -d '{"challenge_id":3}'
+    kubectl scale deploy/otel-lgtm --replicas=1
+    kubectl rollout status deploy/otel-lgtm
+    ```
+    The app answered `200` in 0.21s and the create `200` in 0.75s. In a longer run of 31s with the pod at 0, 120 of 120 probes answered `200`, Grafana did not answer, and otel-lgtm was Ready 11s after scaling back. The old trace, the dashboard and the older metrics were still there. The first ~20s of traces were lost (about 37 of 120 probes have no trace) and the metric series misses two samples at a 30s step; why the traces were cut there was not investigated. Each service logged `traces export: exporter export timeout: ... connection refused` and `failed to upload metrics: ...`.
+24. Take Kafka down and watch the failed publishes:
+    ```bash
+    kubectl scale deploy/kafka --replicas=0
+    curl -s -o /dev/null -w "%{http_code} in %{time_total}s\n" -X POST localhost:8000/instance/create -H 'Content-Type: application/json' -d '{"challenge_id":4}'
+    ```
+    The create answered `200` in 0.74s. About 10s later, Prometheus has `sum by (topic)(aurelius_kafka_publish_failed_total)` at `instances.created` 1, and Loki `{app=~"backend-post|backend-put"} |= "Failed to publish"` shows `Failed to publish 1 event(s) to instances.created: ... connection refused`. An earlier run with 2 creates and 1 update gave 3 failed publishes, and creates of 1.26s and 1.28s, against 0.74s in this run (not investigated). To bring Kafka back, with the 3 partitions:
+    ```bash
+    kubectl scale deploy/kafka --replicas=1
+    kubectl rollout status deploy/kafka
+    ```
+    and then the 4 commands of the recipe in [Kafka](#kafka). It took 17s from `scale deploy/kafka --replicas=1` to the events pods being Ready (run twice: 17s both times), and the 3 partitions were back. The 4 events pods restarted once, as they do whenever Kafka restarts.
+25. Clean up: `kubectl delete pod,svc -l aurelius.instance` removes the Pods and Services and leaves their rows `active` until they expire, so destroy them in the UI first (see [How to kill it](#how-to-kill-it)).
