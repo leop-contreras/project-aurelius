@@ -27,6 +27,13 @@ if ! minikube status > /dev/null 2>&1; then
     --ports=127.0.0.1:3000:3000,127.0.0.1:8000:8000,127.0.0.1:8080:8080,127.0.0.1:10000-10100:10000-10100
 fi
 
+echo "Removing old instances..."
+kubectl delete pod,svc -l aurelius.instance
+
+echo "Loading instance image..."
+docker pull hashicorp/http-echo:latest
+minikube image load hashicorp/http-echo:latest
+
 echo "Building images..."
 for image in backend api-service events-service nginx-gateway frontend; do
   minikube image build -t aurelius-$image:latest ./$image
