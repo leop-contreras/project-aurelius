@@ -62,8 +62,8 @@ func setWorkerID(ctx context.Context) {
 	grpc.SetHeader(ctx, metadata.Pairs("x-worker-id", debugWorkerID))
 }
 
-func publishEvent(w *kafka.Writer, eventType string, instance *models.Instance) {
-	kafkax.Publish(w, strconv.Itoa(instance.ID), events.InstanceEvent{
+func publishEvent(ctx context.Context, w *kafka.Writer, eventType string, instance *models.Instance) {
+	kafkax.Publish(ctx, w, strconv.Itoa(instance.ID), events.InstanceEvent{
 		EventID:    uuid.NewString(),
 		Type:       eventType,
 		InstanceID: instance.ID,
@@ -139,7 +139,7 @@ func (c *WriteController) CreateInstance(ctx context.Context, req *proto_gen.Cre
 	}
 	log.Printf("Instance %d running as %s on port %d", instance.ID, kubex.Name(instance.ID), instance.Port)
 
-	publishEvent(c.Events, events.TopicInstanceCreated, instance)
+	publishEvent(ctx, c.Events, events.TopicInstanceCreated, instance)
 	setWorkerID(ctx)
 	return toProto(instance), nil
 }
@@ -184,7 +184,7 @@ func (c *UpdateController) UpdateStatus(ctx context.Context, req *proto_gen.Upda
 	}
 	log.Printf("Instance %d inactive, container removed", instance.ID)
 
-	publishEvent(c.Events, events.TopicInstanceStatusUpdated, instance)
+	publishEvent(ctx, c.Events, events.TopicInstanceStatusUpdated, instance)
 	setWorkerID(ctx)
 	return toProto(instance), nil
 }

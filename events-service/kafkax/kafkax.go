@@ -8,7 +8,42 @@ import (
 	"time"
 
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
+
+type headerCarrier struct {
+	headers *[]kafka.Header
+}
+
+func (c headerCarrier) Get(key string) string {
+	for _, h := range *c.headers {
+		if h.Key == key {
+			return string(h.Value)
+		}
+	}
+	return ""
+}
+
+func (c headerCarrier) Set(key, value string) {
+	for i, h := range *c.headers {
+		if h.Key == key {
+			(*c.headers)[i].Value = []byte(value)
+			return
+		}
+	}
+	*c.headers = append(*c.headers, kafka.Header{Key: key, Value: []byte(value)})
+}
+
+func (c headerCarrier) Keys() []string {
+	keys := make([]string, 0, len(*c.headers))
+	for _, h := range *c.headers {
+		keys = append(keys, h.Key)
+	}
+	return keys
+}
 
 func EnsureTopic(broker, topic string, partitions int) error {
 	conn, err := kafka.Dial("tcp", broker)
@@ -73,9 +108,23 @@ func consumeOnce(ctx context.Context, brokers []string, topics []string, groupID
 			return err
 		}
 
-		if err := processWithRetry(ctx, handle, msg, 3); err != nil {
+		msgCtx := otel.GetTextMapPropagator().Extract(ctx, headerCarrier{&msg.Headers})
+		msgCtx, span := otel.Tracer("aurelius").Start(msgCtx, "consume "+msg.Topic,
+			trace.WithSpanKind(trace.SpanKindConsumer),
+			trace.WithAttributes(
+				attribute.String("messaging.system", "kafka"),
+				attribute.String("messaging.destination.name", msg.Topic),
+				attribute.String("messaging.consumer.group.name", groupID),
+				attribute.Int("messaging.destination.partition.id", msg.Partition),
+				attribute.Int64("messaging.kafka.offset", msg.Offset),
+			))
+
+		if err := processWithRetry(msgCtx, handle, msg, 3); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
 			log.Printf("Giving up on %s partition=%d offset=%d: %v", msg.Topic, msg.Partition, msg.Offset, err)
 		}
+		span.End()
 
 		if err := r.CommitMessages(ctx, msg); err != nil {
 			return err
