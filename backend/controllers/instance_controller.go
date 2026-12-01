@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"log"
-	"main/dockerx"
 	"main/events"
 	"main/kafkax"
+	"main/kubex"
 	"main/models"
 	"main/proto_gen"
 	"os"
@@ -33,7 +33,7 @@ type WriteController struct {
 	proto_gen.UnimplementedInstanceServiceServer
 	InstanceModel  *models.InstanceModel
 	ChallengeModel *models.ChallengeModel
-	Docker         *dockerx.Client
+	Kube           *kubex.Client
 	MaxContainers  int
 	Events         *kafka.Writer
 }
@@ -41,7 +41,7 @@ type WriteController struct {
 type UpdateController struct {
 	proto_gen.UnimplementedInstanceServiceServer
 	InstanceModel *models.InstanceModel
-	Docker        *dockerx.Client
+	Kube          *kubex.Client
 	ReadClient    proto_gen.InstanceServiceClient
 	Events        *kafka.Writer
 }
@@ -127,13 +127,9 @@ func (c *WriteController) CreateInstance(ctx context.Context, req *proto_gen.Cre
 		return nil, status.Error(codes.Internal, "Failed to create instance")
 	}
 
-	if err := c.Docker.PullImage(); err != nil {
-		log.Printf("Failed to pull image: %v", err)
-	}
-
-	if err := c.Docker.RunContainer(instance.ID, instance.Name, instance.Port); err != nil {
+	if err := c.Kube.RunInstance(instance.ID, instance.Name, instance.Port); err != nil {
 		log.Printf("Failed to start container for instance %d: %v", instance.ID, err)
-		if err := c.Docker.RemoveContainer(instance.ID); err != nil {
+		if err := c.Kube.RemoveInstance(instance.ID); err != nil {
 			log.Printf("Failed to remove container for instance %d: %v", instance.ID, err)
 		}
 		if err := c.InstanceModel.DeleteInstance(instance.ID); err != nil {
@@ -141,7 +137,7 @@ func (c *WriteController) CreateInstance(ctx context.Context, req *proto_gen.Cre
 		}
 		return nil, status.Error(codes.Internal, "Failed to start container")
 	}
-	log.Printf("Instance %d running as %s on port %d", instance.ID, dockerx.ContainerName(instance.ID), instance.Port)
+	log.Printf("Instance %d running as %s on port %d", instance.ID, kubex.Name(instance.ID), instance.Port)
 
 	publishEvent(c.Events, events.TopicInstanceCreated, instance)
 	setWorkerID(ctx)
@@ -177,7 +173,7 @@ func (c *UpdateController) UpdateStatus(ctx context.Context, req *proto_gen.Upda
 		return nil, status.Error(codes.FailedPrecondition, "Inactive instances cannot be reactivated")
 	}
 
-	if err := c.Docker.RemoveContainer(int(req.Id)); err != nil {
+	if err := c.Kube.RemoveInstance(int(req.Id)); err != nil {
 		log.Printf("Failed to remove container for instance %d: %v", req.Id, err)
 		return nil, status.Error(codes.Internal, "Failed to remove container")
 	}
@@ -230,7 +226,7 @@ func (c *UpdateController) AutoClean() {
 		}
 
 		for _, instance := range expired {
-			if err := c.Docker.RemoveContainer(instance.ID); err != nil {
+			if err := c.Kube.RemoveInstance(instance.ID); err != nil {
 				log.Printf("Failed to remove container for instance %d: %v", instance.ID, err)
 				continue
 			}

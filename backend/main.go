@@ -11,9 +11,9 @@ import (
 	"syscall"
 
 	"main/controllers"
-	"main/dockerx"
 	"main/events"
 	"main/kafkax"
+	"main/kubex"
 	"main/models"
 	"main/proto_gen"
 
@@ -49,7 +49,7 @@ func main() {
 
 	instanceModel := &models.InstanceModel{DB: db}
 	challengeModel := &models.ChallengeModel{DB: db}
-	dockerClient := dockerx.NewClient(os.Getenv("DOCKER_SOCKET"))
+	kubeClient := kubex.NewClient()
 
 	log.Printf("Starting worker %v", debugWorkerID)
 
@@ -70,7 +70,7 @@ func main() {
 		proto_gen.RegisterInstanceServiceServer(grpcServer, &controllers.WriteController{
 			InstanceModel:  instanceModel,
 			ChallengeModel: challengeModel,
-			Docker:         dockerClient,
+			Kube:           kubeClient,
 			MaxContainers:  maxContainers,
 			Events:         writer,
 		})
@@ -84,7 +84,7 @@ func main() {
 		defer writer.Close()
 		updateController := &controllers.UpdateController{
 			InstanceModel: instanceModel,
-			Docker:        dockerClient,
+			Kube:          kubeClient,
 			ReadClient:    proto_gen.NewInstanceServiceClient(conn),
 			Events:        writer,
 		}
