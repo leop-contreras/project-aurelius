@@ -10,8 +10,11 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
+
+var publishFailed, _ = otel.Meter("aurelius").Int64Counter("aurelius.kafka.publish.failed")
 
 type headerCarrier struct {
 	headers *[]kafka.Header
@@ -55,6 +58,7 @@ func NewWriter(brokers []string, topic string) *kafka.Writer {
 		Completion: func(messages []kafka.Message, err error) {
 			if err != nil {
 				log.Printf("Failed to publish %d event(s) to %s: %v", len(messages), topic, err)
+				publishFailed.Add(context.Background(), int64(len(messages)), metric.WithAttributes(attribute.String("topic", topic)))
 			}
 		},
 	}
@@ -82,5 +86,6 @@ func Publish(ctx context.Context, w *kafka.Writer, key string, event any) {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 		log.Printf("Failed to publish event to %s: %v", w.Topic, err)
+		publishFailed.Add(context.Background(), 1, metric.WithAttributes(attribute.String("topic", w.Topic)))
 	}
 }

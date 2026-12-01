@@ -23,6 +23,8 @@ import (
 
 	_ "github.com/lib/pq"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
@@ -158,6 +160,18 @@ func main() {
 			Events:        writer,
 		}
 		proto_gen.RegisterInstanceServiceServer(grpcServer, updateController)
+		_, err = otel.Meter("aurelius").Int64ObservableGauge("aurelius.instances.active",
+			metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
+				active, err := instanceModel.CountActive()
+				if err != nil {
+					return err
+				}
+				o.Observe(int64(active))
+				return nil
+			}))
+		if err != nil {
+			log.Printf("Failed to create active instances gauge: %v", err)
+		}
 		go updateController.AutoClean()
 	default:
 		log.Fatalf("Unknown role: %s", role)

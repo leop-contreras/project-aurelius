@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net"
+	"os"
 	"strconv"
 	"time"
 
@@ -11,8 +12,11 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
+
+var eventsConsumed, _ = otel.Meter("aurelius").Int64Counter("aurelius.events.consumed")
 
 type headerCarrier struct {
 	headers *[]kafka.Header
@@ -123,6 +127,8 @@ func consumeOnce(ctx context.Context, brokers []string, topics []string, groupID
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 			log.Printf("Giving up on %s partition=%d offset=%d: %v", msg.Topic, msg.Partition, msg.Offset, err)
+		} else {
+			eventsConsumed.Add(msgCtx, 1, metric.WithAttributes(attribute.String("role", os.Getenv("ROLE")), attribute.String("topic", msg.Topic)))
 		}
 		span.End()
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -22,6 +23,10 @@ import (
 )
 
 var debugWorkerID = os.Getenv("DEBUG_WORKER_ID")
+
+var meter = otel.Meter("aurelius")
+var instancesCreated, _ = meter.Int64Counter("aurelius.instances.created")
+var instancesExpired, _ = meter.Int64Counter("aurelius.instances.expired")
 
 type ReadController struct {
 	proto_gen.UnimplementedInstanceServiceServer
@@ -138,6 +143,7 @@ func (c *WriteController) CreateInstance(ctx context.Context, req *proto_gen.Cre
 		return nil, status.Error(codes.Internal, "Failed to start container")
 	}
 	log.Printf("Instance %d running as %s on port %d", instance.ID, kubex.Name(instance.ID), instance.Port)
+	instancesCreated.Add(ctx, 1)
 
 	publishEvent(ctx, c.Events, events.TopicInstanceCreated, instance)
 	setWorkerID(ctx)
@@ -235,6 +241,7 @@ func (c *UpdateController) AutoClean() {
 				continue
 			}
 			log.Printf("Instance %d expired, container removed", instance.ID)
+			instancesExpired.Add(context.Background(), 1)
 		}
 	}
 }
