@@ -82,6 +82,7 @@ spec:
       labels:
         app: backend-post
     spec:
+      serviceAccountName: instance-manager
       containers:
         - name: backend
           image: aurelius-backend:latest
@@ -152,6 +153,7 @@ spec:
       labels:
         app: backend-put
     spec:
+      serviceAccountName: instance-manager
       containers:
         - name: backend
           image: aurelius-backend:latest
