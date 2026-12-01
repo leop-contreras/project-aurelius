@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"fmt"
 	"log"
@@ -19,10 +21,36 @@ import (
 
 	_ "github.com/lib/pq"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
+
+func loadServerTLSCredentials() (credentials.TransportCredentials, error) {
+	pemClientCA, err := os.ReadFile("/etc/ssl/certs/grpc/ca.crt")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read CA cert: %w", err)
+	}
+	certPool := x509.NewCertPool()
+	if !certPool.AppendCertsFromPEM(pemClientCA) {
+		return nil, fmt.Errorf("failed to add client CA certificate")
+	}
+
+	serverCert, err := tls.LoadX509KeyPair("/etc/ssl/certs/grpc/tls.crt", "/etc/ssl/certs/grpc/tls.key")
+	if err != nil {
+		return nil, fmt.Errorf("failed to load server key pair: %w", err)
+	}
+
+	config := &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    certPool,
+		MinVersion:   tls.VersionTLS13,
+	}
+
+	return credentials.NewTLS(config), nil
+}
 
 func main() {
 	dbHost := os.Getenv("DB_HOST")
@@ -53,8 +81,16 @@ func main() {
 
 	log.Printf("Starting worker %v", debugWorkerID)
 
-	grpcServer := grpc.NewServer()
-	healthpb.RegisterHealthServer(grpcServer, health.NewServer())
+	creds, err := loadServerTLSCredentials()
+	if err != nil {
+		log.Fatalf("TLS setup failed: %v", err)
+	}
+
+	grpcServer := grpc.NewServer(grpc.Creds(creds))
+	healthServer := health.NewServer()
+	healthpb.RegisterHealthServer(grpcServer, healthServer)
+	plainServer := grpc.NewServer()
+	healthpb.RegisterHealthServer(plainServer, healthServer)
 
 	role := os.Getenv("ROLE")
 	switch role {
@@ -99,11 +135,24 @@ func main() {
 		log.Fatalf("Failed to listen: %v", err)
 	}
 
+	healthLis, err := net.Listen("tcp", ":50052")
+	if err != nil {
+		log.Fatalf("Failed to listen: %v", err)
+	}
+
+	go func() {
+		log.Println("Health server is running on port 50052...")
+		if err := plainServer.Serve(healthLis); err != nil {
+			log.Fatal(err)
+		}
+	}()
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigCh
 		log.Printf("Shutting down worker %v", debugWorkerID)
+		plainServer.Stop()
 		grpcServer.GracefulStop()
 	}()
 

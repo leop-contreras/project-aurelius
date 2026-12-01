@@ -18,6 +18,7 @@ spec:
           imagePullPolicy: Never
           ports:
             - containerPort: 50051
+            - containerPort: 50052
           env:
             - name: DB_HOST
               value: db
@@ -52,9 +53,17 @@ spec:
                   fieldPath: metadata.name
           readinessProbe:
             grpc:
-              port: 50051
+              port: 50052
             periodSeconds: 5
             timeoutSeconds: 2
+          volumeMounts:
+            - name: grpc-server-certs
+              mountPath: /etc/ssl/certs/grpc
+              readOnly: true
+      volumes:
+        - name: grpc-server-certs
+          secret:
+            secretName: grpc-server-secret
 ---
 apiVersion: v1
 kind: Service
@@ -89,6 +98,7 @@ spec:
           imagePullPolicy: Never
           ports:
             - containerPort: 50051
+            - containerPort: 50052
           env:
             - name: DB_HOST
               value: db
@@ -123,9 +133,17 @@ spec:
                   fieldPath: metadata.name
           readinessProbe:
             grpc:
-              port: 50051
+              port: 50052
             periodSeconds: 5
             timeoutSeconds: 2
+          volumeMounts:
+            - name: grpc-server-certs
+              mountPath: /etc/ssl/certs/grpc
+              readOnly: true
+      volumes:
+        - name: grpc-server-certs
+          secret:
+            secretName: grpc-server-secret
 ---
 apiVersion: v1
 kind: Service
@@ -160,6 +178,7 @@ spec:
           imagePullPolicy: Never
           ports:
             - containerPort: 50051
+            - containerPort: 50052
           env:
             - name: DB_HOST
               value: db
@@ -194,9 +213,17 @@ spec:
                   fieldPath: metadata.name
           readinessProbe:
             grpc:
-              port: 50051
+              port: 50052
             periodSeconds: 5
             timeoutSeconds: 2
+          volumeMounts:
+            - name: grpc-server-certs
+              mountPath: /etc/ssl/certs/grpc
+              readOnly: true
+      volumes:
+        - name: grpc-server-certs
+          secret:
+            secretName: grpc-server-secret
 ---
 apiVersion: v1
 kind: Service
