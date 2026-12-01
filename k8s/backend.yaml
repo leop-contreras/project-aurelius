@@ -220,10 +220,16 @@ spec:
             - name: grpc-server-certs
               mountPath: /etc/ssl/certs/grpc
               readOnly: true
+            - name: grpc-client-certs
+              mountPath: /etc/ssl/certs/grpc-client
+              readOnly: true
       volumes:
         - name: grpc-server-certs
           secret:
             secretName: grpc-server-secret
+        - name: grpc-client-certs
+          secret:
+            secretName: grpc-client-secret
 ---
 apiVersion: v1
 kind: Service

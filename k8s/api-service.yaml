@@ -21,6 +21,14 @@ spec:
           env:
             - name: GATEWAY_GRPC_ADDR
               value: nginx-gateway:9000
+          volumeMounts:
+            - name: grpc-client-certs
+              mountPath: /etc/ssl/certs/grpc-client
+              readOnly: true
+      volumes:
+        - name: grpc-client-certs
+          secret:
+            secretName: grpc-client-secret
 ---
 apiVersion: v1
 kind: Service

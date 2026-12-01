@@ -22,7 +22,6 @@ import (
 	_ "github.com/lib/pq"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -46,6 +45,31 @@ func loadServerTLSCredentials() (credentials.TransportCredentials, error) {
 		Certificates: []tls.Certificate{serverCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    certPool,
+		MinVersion:   tls.VersionTLS13,
+	}
+
+	return credentials.NewTLS(config), nil
+}
+
+func loadClientTLSCredentials() (credentials.TransportCredentials, error) {
+	pemServerCA, err := os.ReadFile("/etc/ssl/certs/grpc-client/ca.crt")
+	if err != nil {
+		return nil, err
+	}
+	certPool := x509.NewCertPool()
+	if !certPool.AppendCertsFromPEM(pemServerCA) {
+		return nil, fmt.Errorf("failed to add server CA certificate")
+	}
+
+	clientCert, err := tls.LoadX509KeyPair("/etc/ssl/certs/grpc-client/tls.crt", "/etc/ssl/certs/grpc-client/tls.key")
+	if err != nil {
+		return nil, err
+	}
+
+	config := &tls.Config{
+		Certificates: []tls.Certificate{clientCert},
+		RootCAs:      certPool,
+		ServerName:   "nginx-gateway",
 		MinVersion:   tls.VersionTLS13,
 	}
 
@@ -111,7 +135,11 @@ func main() {
 			Events:         writer,
 		})
 	case "put":
-		conn, err := grpc.NewClient(os.Getenv("GATEWAY_GRPC_ADDR"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		clientCreds, err := loadClientTLSCredentials()
+		if err != nil {
+			log.Fatalf("Failed to load client TLS credentials: %v", err)
+		}
+		conn, err := grpc.NewClient(os.Getenv("GATEWAY_GRPC_ADDR"), grpc.WithTransportCredentials(clientCreds))
 		if err != nil {
 			log.Fatalf("Failed to create grpc client: %v", err)
 		}
