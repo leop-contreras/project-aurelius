@@ -37,6 +37,8 @@ minikube image load hashicorp/http-echo:latest
 echo "Loading observability images..."
 docker pull grafana/otel-lgtm:0.41.2
 minikube image load grafana/otel-lgtm:0.41.2
+docker pull grafana/alloy:v1.22.0
+minikube image load grafana/alloy:v1.22.0
 
 echo "Creating the certificates..."
 if [ ! -f certs/ca.crt ]; then

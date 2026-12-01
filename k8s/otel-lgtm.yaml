@@ -62,6 +62,9 @@ spec:
     - name: otlp-http
       port: 4318
       targetPort: 4318
+    - name: loki
+      port: 3100
+      targetPort: 3100
 ---
 apiVersion: v1
 kind: Service
