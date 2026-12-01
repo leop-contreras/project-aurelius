@@ -145,7 +145,7 @@
     {
       "type": "timeseries",
       "title": "RPC errors (gRPC code other than OK)",
-      "description": "",
+      "description": "Client side includes calls that never reach a backend (UNAVAILABLE when a pool is empty).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -184,7 +184,7 @@
             "uid": "prometheus"
           },
           "expr": "sum by (job, rpc_response_status_code)(rate(rpc_server_call_duration_seconds_count{rpc_response_status_code!=\"OK\"}[1m]))",
-          "legendFormat": "{{job}} {{rpc_response_status_code}}"
+          "legendFormat": "server {{job}} {{rpc_response_status_code}}"
         },
         {
           "refId": "B",
@@ -192,7 +192,16 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(rpc_server_call_duration_seconds_count{rpc_response_status_code!=\"OK\"}[1m])) or vector(0)",
+          "expr": "sum by (job, rpc_response_status_code)(rate(rpc_client_call_duration_seconds_count{rpc_response_status_code!=\"OK\"}[1m]))",
+          "legendFormat": "client {{job}} {{rpc_response_status_code}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(rpc_client_call_duration_seconds_count{rpc_response_status_code!=\"OK\"}[1m])) or vector(0)",
           "legendFormat": "all"
         }
       ],
