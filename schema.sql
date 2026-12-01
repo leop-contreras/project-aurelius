@@ -31,7 +31,7 @@ CREATE TABLE instance_history (
     instance_id INT NOT NULL,
     name VARCHAR(255) NOT NULL,
     status VARCHAR(50) NOT NULL,
-    worker_id VARCHAR(10) NOT NULL,
+    worker_id VARCHAR(64) NOT NULL,
     occurred_at TIMESTAMPTZ NOT NULL,
     recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
