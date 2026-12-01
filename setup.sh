@@ -34,6 +34,10 @@ echo "Loading instance image..."
 docker pull hashicorp/http-echo:latest
 minikube image load hashicorp/http-echo:latest
 
+echo "Loading observability images..."
+docker pull grafana/otel-lgtm:0.41.2
+minikube image load grafana/otel-lgtm:0.41.2
+
 echo "Creating the certificates..."
 if [ ! -f certs/ca.crt ]; then
   bash certs.sh
@@ -59,7 +63,7 @@ kubectl apply -f k8s/
 for deploy in backend-get backend-post backend-put events-audit events-history api-service nginx-gateway frontend; do
   kubectl rollout restart deploy/$deploy
 done
-for deploy in backend-get backend-post backend-put events-audit events-history api-service nginx-gateway frontend; do
+for deploy in backend-get backend-post backend-put events-audit events-history api-service nginx-gateway frontend otel-lgtm; do
   kubectl rollout status deploy/$deploy --timeout=300s
 done
 
