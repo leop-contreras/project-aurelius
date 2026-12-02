@@ -16,6 +16,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/segmentio/kafka-go"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -67,6 +69,10 @@ func setWorkerID(ctx context.Context) {
 	grpc.SetHeader(ctx, metadata.Pairs("x-worker-id", debugWorkerID))
 }
 
+func setInstanceID(ctx context.Context, id int) {
+	trace.SpanFromContext(ctx).SetAttributes(attribute.Int("aurelius.instance.id", id))
+}
+
 func publishEvent(ctx context.Context, w *kafka.Writer, eventType string, instance *models.Instance) {
 	kafkax.Publish(ctx, w, strconv.Itoa(instance.ID), events.InstanceEvent{
 		EventID:    uuid.NewString(),
@@ -80,6 +86,7 @@ func publishEvent(ctx context.Context, w *kafka.Writer, eventType string, instan
 }
 
 func (c *ReadController) GetInstance(ctx context.Context, req *proto_gen.GetInstanceRequest) (*proto_gen.Instance, error) {
+	setInstanceID(ctx, int(req.Id))
 	instance, err := c.InstanceModel.GetInstanceByID(int(req.Id))
 	if err != nil {
 		if errors.Is(err, models.ErrNotFound) {
@@ -131,6 +138,7 @@ func (c *WriteController) CreateInstance(ctx context.Context, req *proto_gen.Cre
 		}
 		return nil, status.Error(codes.Internal, "Failed to create instance")
 	}
+	setInstanceID(ctx, instance.ID)
 
 	if err := c.Kube.RunInstance(instance.ID, instance.Name, instance.Port); err != nil {
 		log.Printf("Failed to start container for instance %d: %v", instance.ID, err)
@@ -162,6 +170,7 @@ func (c *UpdateController) checkInstance(ctx context.Context, id int32) (*proto_
 }
 
 func (c *UpdateController) UpdateStatus(ctx context.Context, req *proto_gen.UpdateStatusRequest) (*proto_gen.Instance, error) {
+	setInstanceID(ctx, int(req.Id))
 	if req.Status != "active" && req.Status != "inactive" {
 		return nil, status.Error(codes.InvalidArgument, "Invalid status")
 	}
@@ -196,6 +205,7 @@ func (c *UpdateController) UpdateStatus(ctx context.Context, req *proto_gen.Upda
 }
 
 func (c *UpdateController) RenewInstance(ctx context.Context, req *proto_gen.RenewInstanceRequest) (*proto_gen.Instance, error) {
+	setInstanceID(ctx, int(req.Id))
 	current, err := c.checkInstance(ctx, req.Id)
 	if err != nil {
 		return nil, err
