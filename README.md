@@ -395,7 +395,7 @@ Grafana at <http://localhost:3000> (user `admin`, password `admin`) shows traces
 
 | Signal | What you get | How it gets there | Where to look |
 |---|---|---|---|
-| Traces | One trace per request: HTTP in api-service, gRPC client, gRPC server in the backend (the put to get check included), `publish` to Kafka and a `consume` in audit and in history. 100% of requests are sampled. | The OpenTelemetry SDK (`otelx`) in api-service, the backends and events-service, over OTLP gRPC to `otel-lgtm:4317`. | Explore, Tempo |
+| Traces | One trace per request: HTTP in api-service, gRPC client, gRPC server in the backend (the put to get check included), `publish` to Kafka and a `consume` in audit and in history. 100% of requests are sampled. Every API answer has its trace id in `X-Trace-Id`, and the backend's gRPC server span has the instance id in `aurelius.instance.id`. | The OpenTelemetry SDK (`otelx`) in api-service, the backends and events-service, over OTLP gRPC to `otel-lgtm:4317`. | Explore, Tempo |
 | Metrics | RPC and HTTP duration (from `otelgrpc` and `otelhttp`) and 5 own metrics (below). | The same SDK pushes every 10s to the Collector, which writes to Prometheus. There is no `/metrics` and no scrape. | Explore, Prometheus, and the dashboard "Aurelius" |
 | Logs | The stdout of every pod in `default`, including the instance Pods. | The Alloy DaemonSet reads the logs through the Kubernetes API and sends them to Loki on `otel-lgtm:3100`. Not through OTLP, and no code changed: the log lines carry no `trace_id`. | Explore, Loki, and the logs panel of the dashboard |
 
@@ -432,7 +432,7 @@ The automatic ones are `rpc_server_call_duration_seconds_*`, `rpc_client_call_du
 | backend to Kafka | `publish <topic>` span, and the context goes in the `traceparent` header of the Kafka message. The span measures queueing, because the writer is async. |
 | Kafka to audit and history | `consume <topic>` spans, children of the publish span, with partition, offset and group. A message with no header (for example from `kafka-console-producer.sh`) is processed and starts a new trace with no parent (measured). |
 
-Not traced: Postgres queries, calls to the Kubernetes API and the health port 50052 (the kubelet calls it every 5s on 9 pods). The frontend polls `/instances` and `/status` every 2s, so each open tab makes about one trace per second: search by span name or route, not by "latest".
+Not traced: Postgres queries, calls to the Kubernetes API, the auto-clean of expired instances, and the health port 50052 (the kubelet calls it every 5s on 9 pods). The frontend polls `/instances` and `/status` every 2s, so each open tab makes about one trace per second: search by span name or route, not by "latest".
 
 A creation, as Tempo shows it (6 spans), and an update to inactive (8 spans):
 
@@ -488,22 +488,39 @@ Run them while something is calling the API, because the rates are 0 when nothin
 | Tempo (TraceQL) | `{ name = "PUT /instance/update-status" && span.http.response.status_code = 200 }` | Updates that worked |
 | Tempo (TraceQL) | `{ name =~ "consume .*" && resource.aurelius.role = "history" }` | Traces where history consumed an event |
 | Tempo (TraceQL) | `{ span.http.response.status_code = 404 }` | Requests that ended in 404 |
+| Tempo (TraceQL) | `{ span.aurelius.instance.id = 7 }` | Every trace that touched instance 7 (create, renew, update, and the put to get check) |
 
-All 13 were run through Grafana's API and returned data, after creating, updating and expiring instances and calling `/instance?id=9999`. In the Loki table the pipe in `\|=` is the filter operator, written `|=` in Explore.
+All 14 were run through Grafana's API and returned data, after creating, updating and expiring instances and calling `/instance?id=9999`. In the Loki table the pipe in `\|=` is the filter operator, written `|=` in Explore.
 
 ### Finding one instance
 
-The spans carry no instance id, so find the trace by route and time, or by pod: the answer to the create has the pod in `X-Worker-Id`. With instance `<id>` and its pod `<post pod>`:
+Every answer from api-service has the id of its trace in `X-Trace-Id` (answers nginx makes by itself, like a `502` with api-service down, don't):
 
-1. Tempo: `{ name = "POST /instance/create" }`, newest first, and match the start time. Or `{ resource.service.instance.id = "<post pod>" && name =~ ".*CreateInstance" }`. The same for the destroy, with `PUT /instance/update-status`.
+```bash
+curl -s -i -X POST localhost:8000/instance/create -d '{"challenge_id": 1}'
+```
+
+```
+HTTP/1.1 200 OK
+...
+X-Trace-Id: 8ed242f36d056f2dd28d07667c61ef3e
+X-Worker-Id: backend-post-5676c5bf66-df8kj
+...
+
+{"id":10,"name":"Echo Chamber","status":"active","port":10000,"expires_at":"2026-12-01T21:32:24Z","renew_count":0,"challenge_id":1}
+```
+
+With instance `<id>`:
+
+1. Tempo, by trace id: paste the `X-Trace-Id` value in Explore, Tempo, TraceQL. Or by instance: `{ span.aurelius.instance.id = <id> }` lists the create, every renew and the destroy. The id is on the backend's gRPC server span only; the other spans of the trace (api-service, `publish`, `consume`) come with it.
 2. Loki: `{app=~"backend-post|backend-put"} |= "Instance <id>"` shows `running as aurelius-instance-<id>`, `exists, checked by read worker ...` and `inactive, container removed`. `{pod="aurelius-instance-<id>"}` shows the Pod's own logs (`server is listening`, each request, `received interrupt, shutting down`). `{app=~"events-audit|events-history"} |~ "instance=<id>|instance <id>"` shows the events.
 3. Pod logs are in UTC, Grafana shows your local time.
 
 ### Limits
 
-- Tempo's search can lag: in one run a trace was missing from a search about a minute after it was made, and showed in every search a few minutes later. Opening it by `trace_id` worked at once.
+- Tempo needs a few seconds. The SDK sends spans in batches every 5s: opened by its `X-Trace-Id`, a creation trace had its first spans 0.5-1.2s after the answer and all 6 after 4.4-5.1s (2 runs; before that Tempo answers `200` with an empty trace). `{ span.aurelius.instance.id = <id> }` listed it after 13.9-14.6s. In one earlier run a search by route missed a trace for about a minute.
 - If otel-lgtm is down the app keeps answering and the exporters log `traces export: ...` and `failed to upload metrics: ...` errors. Telemetry from that window is partly lost (see the Demo).
-- Log lines have no `trace_id`, so there is no link from a trace to its logs. Use the pod name and the time.
+- Log lines have no `trace_id`, so there is no link from a trace to its logs. Use the pod name and the time, or `X-Worker-Id` and the instance id.
 - The counters restart from 0 with their pod, so a rollout resets the "created", "expired" and "consumed" panels.
 - `aurelius_instances_active` comes from 3 pods, and `max` takes the highest. After a rollout the replaced pods' series may still be counted for a while (Prometheus marks a series stale after 5 minutes; not measured here).
 - Memory: the node went from 2.526 GiB to 4.854 GiB (`docker stats`, limit 6 GiB) with otel-lgtm and Alloy running. 1.96 GiB of that was process memory and 3.12 GiB page cache. Per process: grafana 368 MB, otelcol 256 MB, tempo 226 MB, alloy 213 MB, loki 153 MB, prometheus 118 MB.
@@ -551,6 +568,8 @@ The two rows about deleted pods were measured with `grpc_connect_timeout 1s`. Th
 | PUT | `/instance/renew` `{"id"}` | update service |
 | GET | `/health` | nginx liveness, answered by nginx |
 | GET | `/status` | nginx connection stats |
+
+Answers from the API carry `X-Trace-Id` (the trace in Tempo, see [Finding one instance](#finding-one-instance)) and, when they succeed, `X-Worker-Id` (the backend pod).
 
 Grafana is not behind nginx: <http://localhost:3000> goes straight to its own NodePort (user `admin`, password `admin`).
 
